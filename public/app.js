@@ -1,27 +1,96 @@
-import { parse, serialize, isMindmap } from '/src/markdown.js';
+import { parse, serialize, isMindmap, isSummary } from '/src/markdown.js';
 import { Editor } from '/src/editor.js';
+import { History, ownersOf } from '/src/history.js';
+import { firstLink, resolveLink, pagePathFor } from '/src/links.js';
 
 const $ = (s) => document.querySelector(s);
 const svg = $('#svg'), gView = $('#view'), input = $('#edit'), statusEl = $('#status');
-const fileSel = $('#files'), banner = $('#banner'), help = $('#help');
+const fileSel = $('#files'), banner = $('#banner'), help = $('#help'), bandEl = $('#band');
 
 const FONT = '14px "Yu Gothic UI", Meiryo, system-ui, sans-serif';
 const ctx = document.createElement('canvas').getContext('2d');
 ctx.font = FONT;
-const GX = 56, GY = 10, PADX = 12, PADY = 8, LH = 20, MAXW = 320, MINW = 56;
+const GX = 64, GY = 10, PADX = 12, PADY = 8, LH = 20, MAXW = 320, MINW = 56;
+const MAX_DEPTH = 5; // リンク展開のネスト上限
 const PALETTE = ['#e5484d', '#f76b15', '#d9a400', '#30a46c', '#0091ff', '#8e4ec6', '#d6409f'];
 const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const enc = encodeURIComponent;
 
+/* ================= 状態 =================
+ * pages : パス → ページ {path, doc, ed, mtime, unsaved, saving, saveError, conflict, timer, loading, error}
+ *         ファイルごとに文書モデルは1つだけ。同じページを何か所で展開しても同じモデルを表示する。
+ * history: 全ページで共有する Undo/Redo 履歴(コマンドが対象文書を保持しているため共有できる)
+ * owner : ノード → 所属ページ。編集は必ず所属ページのエディタに対して行い、そのファイルだけを保存する。 */
+const history = new History();
+const pages = new Map();
+const owner = new WeakMap();
+let files = [];
 const S = {
-  path: null, ed: null, mtime: 0, sel: null, editing: null,
-  view: { x: 60, y: 60, k: 1 },
-  unsaved: false, saving: false, error: null, conflict: false, note: '',
+  main: null, sel: null, multi: new Set(), editing: null, drag: null,
+  view: { x: 60, y: 60, k: 1 }, note: '', nav: [],
 };
-let boxes = new Map();
-let ids = [];
+const selNodes = () => (S.multi.size ? [...S.multi] : S.sel ? [S.sel] : []);
+const pageOf = (n) => owner.get(n);
 
-/* ---------- レイアウト(右展開ツリー) ---------- */
+let items = []; // 現在の描画項目(描画順)。同じノードが複数箇所に表示されることがあるため、表示単位は「項目」。
+const itemOf = (n) => items.find((i) => i.n === n);
+
+/* ================= ページの読み込み =================  */
+function adopt(F, content, mtime) {
+  F.doc = parse(content);
+  F.ed = new Editor(F.doc, history);
+  F.ed.file = F;
+  F.mtime = mtime;
+  F.unsaved = false; F.saveError = null; F.conflict = false; F.loading = false; F.error = null;
+  const reg = (ns) => ns.forEach((n) => { owner.set(n, F); reg(n.children); });
+  reg(F.doc.roots);
+}
+async function fetchInto(F) {
+  try {
+    const r = await fetch(`/api/file?path=${enc(F.path)}`);
+    if (!r.ok) { F.loading = false; F.error = r.status === 404 ? 'ファイルがありません' : '読み込み失敗'; return F; }
+    const j = await r.json();
+    adopt(F, j.content, j.mtime);
+  } catch { F.loading = false; F.error = '読み込み失敗'; }
+  return F;
+}
+function startLoad(path) { // 展開のための非同期読み込み(読み込み完了後に再描画)
+  const F = { path, loading: true, doc: null, ed: null, mtime: 0 };
+  pages.set(path, F);
+  fetchInto(F).then(() => { if (S.main) render(); });
+  return F;
+}
+
+/* ================= リンクと展開 =================  */
+function expansion(res, chain) {
+  if (!res) return { state: 'missing' };
+  if (chain.includes(res.path)) return { state: 'cycle', path: res.path }; // A→B→A の再帰展開を防ぐ
+  if (chain.length > MAX_DEPTH) return { state: 'depth', path: res.path };
+  const T = pages.get(res.path) ?? startLoad(res.path);
+  if (T.loading) return { state: 'loading', path: res.path };
+  if (T.error || !T.doc) return { state: 'error', path: res.path };
+  const root = T.doc.roots[0];
+  if (!root) return { state: 'empty', path: res.path };
+  return { state: 'ok', F: T, root, path: res.path };
+}
+
+/** ノードから表示項目のツリーを作る。展開中のリンクノードは、リンク先ページのルート直下の子を子として持つ。 */
+function build(n, F, chain, depth, parent) {
+  const link = firstLink(n.text);
+  const res = link ? resolveLink(link.target, files, F.path) : null;
+  const exp = n.meta.expand && link ? expansion(res, chain) : null;
+  const ok = exp?.state === 'ok';
+  const hideOwn = ok || exp?.state === 'loading';
+  const list = ok ? exp.root.children : hideOwn ? [] : n.children; // 展開中は元ページの内容のみ表示する
+  const it = { n, F, depth, parent, link, res, exp, kids: [], sums: [], nKids: list.filter((c) => !isSummary(c)).length, childParent: ok ? exp.root : n };
+  if (!n.meta.fold) {
+    const cF = ok ? exp.F : F, cChain = ok ? [...chain, exp.path] : chain;
+    for (const c of list) (isSummary(c) ? it.sums : it.kids).push(build(c, cF, cChain, depth + 1, it));
+  }
+  return it;
+}
+
+/* ================= レイアウト(右展開ツリー) =================  */
 function wrap(text) {
   const lines = [];
   let cur = '';
@@ -31,48 +100,101 @@ function wrap(text) {
   lines.push(cur);
   return lines;
 }
-function place(n, x, top) {
-  const lines = wrap(n.text);
+function measure(it, x) {
+  const lines = wrap(it.n.text);
   const w = Math.max(MINW, ...lines.map((l) => ctx.measureText(l).width + PADX * 2));
-  const b = { x, w, h: lines.length * LH + PADY * 2, lines, y: 0 };
-  boxes.set(n, b);
-  if (!n.children.length || n.meta.fold) { b.y = top + b.h / 2; return b.h; }
-  let cy = top, first = 0, last = 0;
-  n.children.forEach((c, i) => {
-    const h = place(c, x + w + GX, cy);
-    const cb = boxes.get(c);
-    if (i === 0) first = cb.y;
-    last = cb.y;
-    cy += h + GY;
-  });
-  b.y = (first + last) / 2;
-  return Math.max(cy - GY - top, b.h);
+  Object.assign(it, { x, w, h: lines.length * LH + PADY * 2, lines });
+}
+function place(it, x, top) {
+  measure(it, x);
+  let h;
+  if (!it.kids.length) { it.y = top + it.h / 2; h = it.h; it.maxX = x + it.w; } else {
+    let cy = top, first = 0, last = 0;
+    it.kids.forEach((c, i) => {
+      const ch = place(c, x + it.w + GX, cy);
+      if (i === 0) first = c.y;
+      last = c.y;
+      cy += ch + GY;
+    });
+    it.y = (first + last) / 2;
+    h = Math.max(cy - GY - top, it.h);
+    it.maxX = Math.max(x + it.w, ...it.kids.map((c) => c.maxX));
+  }
+  for (const s of it.sums) { // 要約: 対象グループ(サブツリーを含む)の右側に括弧と要約ノードを置く
+    const tb = it.kids.filter((k) => s.n.targets.includes(k.n));
+    s.hidden = !tb.length;
+    if (s.hidden) continue;
+    const gTop = Math.min(...tb.map((t) => t.sTop)), gBottom = Math.max(...tb.map((t) => t.sBottom));
+    const right = Math.max(...tb.map((t) => t.maxX));
+    measure(s, right + 52);
+    s.y = (gTop + gBottom) / 2;
+    s.br = { x: right + 16, top: gTop, bottom: gBottom };
+    s.maxX = s.x + s.w; s.sTop = s.y - s.h / 2; s.sBottom = s.y + s.h / 2;
+    it.maxX = Math.max(it.maxX, s.maxX);
+  }
+  it.sTop = top;
+  it.sBottom = top + h;
+  return h;
 }
 
-/* ---------- 描画 ---------- */
+/* ================= 描画 =================  */
+const TAGS = {
+  missing: 'リンク先が見つかりません', cycle: '↻ 循環参照のため展開しません', depth: '深さ上限のため展開しません',
+  error: '読み込みに失敗しました', loading: '読み込み中…', empty: 'リンク先に見出しがありません',
+};
 function render() {
-  boxes = new Map();
-  ids = [];
+  items = [];
+  const F0 = S.main;
+  const trees = F0.doc.roots.map((r) => build(r, F0, [F0.path], 0, null));
   let top = 0;
-  for (const r of S.ed.doc.roots) top += place(r, 0, top) + 30;
+  for (const t of trees) top += place(t, 0, top) + 30;
   let edges = '', nodes = '';
-  const draw = (n, depth, color, pb) => {
-    const b = boxes.get(n);
-    const i = ids.push(n) - 1;
-    if (pb) {
-      const x1 = pb.x + pb.w, x2 = b.x, mx = (x1 + x2) / 2;
-      edges += `<path d="M${x1} ${pb.y}C${mx} ${pb.y} ${mx} ${b.y} ${x2} ${b.y}" stroke="${color}"/>`;
+  const colors = new Map();
+  const isSel = (n) => n === S.sel || S.multi.has(n);
+  const group = (it, cls, color, inner = '') => {
+    const i = items.push(it) - 1;
+    const text = it.lines.map((l, li) => `<text x="${PADX}" y="${PADY + LH * li + 15}">${esc(l)}</text>`).join('');
+    let tip = '';
+    if (it.link) {
+      tip = it.res
+        ? `${it.link.target} → ${it.res.path}${it.res.ambiguous ? '(同名のファイルが複数あります: ' + it.res.candidates.join(', ') + ')' : ''}\nCtrl+クリックで開く`
+        : `${it.link.target}(未作成)\nCtrl+クリックで作成して開く`;
+      tip = `<title>${esc(tip)}</title>`;
     }
-    const cls = ['nd', depth === 0 && 'root', n === S.sel && 'sel', S.drag?.nodes.has(n) && 'dim', /\[\[.+?\]\]/.test(n.text) && 'link'].filter(Boolean).join(' ');
-    const text = b.lines.map((l, li) => `<text x="${PADX}" y="${PADY + LH * li + 15}">${esc(l)}</text>`).join('');
-    let fold = '';
-    if (n.children.length && (n.meta.fold || n === S.sel)) {
-      fold = `<g class="fold" data-fold="1" transform="translate(${b.w + 10} ${b.h / 2})"><circle r="8"/><text text-anchor="middle" y="4">${n.meta.fold ? n.children.length : '−'}</text></g>`;
-    }
-    nodes += `<g class="${cls}" data-i="${i}" style="--c:${color}" transform="translate(${b.x} ${b.y - b.h / 2})"><rect width="${b.w}" height="${b.h}" rx="8"/>${text}${fold}</g>`;
-    if (!n.meta.fold) n.children.forEach((c, ci) => draw(c, depth + 1, depth === 0 ? PALETTE[ci % PALETTE.length] : color, b));
+    return `<g class="${cls}" data-i="${i}" style="--c:${color}" transform="translate(${it.x} ${it.y - it.h / 2})">${tip}<rect width="${it.w}" height="${it.h}" rx="8"/>${text}${inner}</g>`;
   };
-  S.ed.doc.roots.forEach((r) => draw(r, 0, '#555', null));
+  const draw = (it, color, pb) => {
+    const n = it.n;
+    colors.set(it, color);
+    if (pb) {
+      const x1 = pb.x + pb.w, x2 = it.x, mx = (x1 + x2) / 2;
+      edges += `<path d="M${x1} ${pb.y}C${mx} ${pb.y} ${mx} ${it.y} ${x2} ${it.y}" stroke="${color}"/>`;
+    }
+    const cls = ['nd', it.depth === 0 && 'root', isSel(n) && 'sel', S.drag?.nodes.has(n) && 'dim',
+      it.link && (it.res ? 'link' : 'link missing'), it.F !== S.main && 'ext'].filter(Boolean).join(' ');
+    let inner = '', bx = it.w + 10;
+    if (it.exp) {
+      const tag = it.exp.state === 'ok' ? `↳ ${it.exp.path}` : TAGS[it.exp.state];
+      inner += `<text class="exttag" x="2" y="-5">${esc(tag)}</text>`;
+    }
+    if (it.link && it.res) { // 展開ボタン(▸/▾)。ページを開く操作(Ctrl+クリック)とは別
+      inner += `<g class="fold xbtn" data-expand="1" transform="translate(${bx} ${it.h / 2})"><circle r="8"/><text text-anchor="middle" y="4">${n.meta.expand ? '▾' : '▸'}</text></g>`;
+      bx += 22;
+    }
+    if (it.nKids && (n.meta.fold || n === S.sel)) {
+      inner += `<g class="fold" data-fold="1" transform="translate(${bx} ${it.h / 2})"><circle r="8"/><text text-anchor="middle" y="4">${n.meta.fold ? it.nKids : '−'}</text></g>`;
+    }
+    nodes += group(it, cls, color, inner);
+    it.kids.forEach((c, ci) => draw(c, it.depth === 0 ? PALETTE[ci % PALETTE.length] : color, it));
+    for (const s of it.sums) {
+      if (s.hidden) continue;
+      const sc = colors.get(it.kids.find((k) => s.n.targets.includes(k.n))) ?? color;
+      const { x, top: t, bottom: bt } = s.br, mid = (t + bt) / 2;
+      edges += `<path d="M${x} ${t}Q${x + 9} ${t} ${x + 9} ${t + 9}V${mid - 9}Q${x + 9} ${mid} ${x + 18} ${mid}Q${x + 9} ${mid} ${x + 9} ${mid + 9}V${bt - 9}Q${x + 9} ${bt} ${x} ${bt}M${x + 18} ${mid}H${s.x}" stroke="${sc}"/>`;
+      nodes += group(s, ['nd', 'summary', isSel(s.n) && 'sel', S.drag?.nodes.has(s.n) && 'dim', s.F !== S.main && 'ext'].filter(Boolean).join(' '), sc);
+    }
+  };
+  trees.forEach((t) => draw(t, '#555', null));
   gView.innerHTML = `<g class="edges">${edges}</g>${nodes}`;
   applyView();
 }
@@ -82,7 +204,7 @@ function applyView() {
   if (S.editing) positionInput();
 }
 function ensureVisible(n) {
-  const b = boxes.get(n);
+  const b = itemOf(n);
   if (!b) return;
   const r = svg.getBoundingClientRect(), { x, y, k } = S.view, m = 40;
   const left = x + b.x * k, right = x + (b.x + b.w) * k, top = y + (b.y - b.h / 2) * k, bottom = y + (b.y + b.h / 2) * k;
@@ -91,136 +213,263 @@ function ensureVisible(n) {
   applyView();
 }
 
-/* ---------- 保存 ---------- */
-let saveTimer = null;
+/* ================= 保存(ファイルごと) =================  */
 function setStatus() {
+  const all = [...pages.values()].filter((F) => F.doc);
+  const names = (k) => all.filter((F) => F[k]).map((F) => F.path).join(', ');
   let s = '保存済み', st = 'ok';
-  if (S.conflict) { s = '外部で変更されています'; st = 'conflict'; }
-  else if (S.error) { s = `保存失敗(${S.error}) クリックで再試行`; st = 'err'; }
-  else if (S.saving) { s = '保存中…'; st = 'saving'; }
-  else if (S.unsaved) { s = '未保存'; st = 'dirty'; }
+  if (names('conflict')) { s = `外部で変更されています: ${names('conflict')}`; st = 'conflict'; }
+  else if (names('saveError')) { s = `保存失敗: ${names('saveError')} クリックで再試行`; st = 'err'; }
+  else if (names('saving')) { s = '保存中…'; st = 'saving'; }
+  else if (names('unsaved')) { s = '未保存'; st = 'dirty'; }
   statusEl.textContent = s + (S.note ? `  ${S.note}` : '');
   statusEl.dataset.s = st;
 }
-function touch() {
-  S.unsaved = true;
+function touch(F) {
+  if (!F || !F.doc) return;
+  F.unsaved = true;
   setStatus();
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => save(), 600);
+  clearTimeout(F.timer);
+  F.timer = setTimeout(() => save(F), 600);
 }
-async function save(force = false) {
-  clearTimeout(saveTimer);
-  if (!S.path || !S.unsaved || S.conflict && !force) return;
-  if (S.saving) return;
-  if (S.editing) { saveTimer = setTimeout(() => save(), 600); return; }
-  S.saving = true;
-  S.error = null;
+const touchOwners = (cmd) => ownersOf(cmd).forEach((ed) => touch(ed.file));
+async function save(F, force = false) {
+  clearTimeout(F.timer);
+  if (!F.doc || !F.unsaved || (F.conflict && !force) || F.saving) return;
+  if (S.editing && pageOf(S.editing.node) === F) { F.timer = setTimeout(() => save(F), 600); return; }
+  F.saving = true;
+  F.saveError = null;
   setStatus();
-  const content = serialize(S.ed.doc);
+  const content = serialize(F.doc);
   try {
-    const r = await fetch(`/api/file?path=${enc(S.path)}`, {
+    const r = await fetch(`/api/file?path=${enc(F.path)}`, {
       method: 'PUT', body: content,
-      headers: { 'x-base-mtime': String(S.mtime), ...(force ? { 'x-force': '1' } : {}) },
+      headers: { 'x-base-mtime': String(F.mtime), ...(force ? { 'x-force': '1' } : {}) },
     });
-    if (r.status === 409) { S.conflict = true; showConflict(); }
+    if (r.status === 409) { F.conflict = true; showConflict(); }
     else if (!r.ok) throw new Error(`HTTP ${r.status}`);
     else {
-      S.mtime = (await r.json()).mtime;
-      S.conflict = false;
-      banner.style.display = 'none';
-      S.unsaved = serialize(S.ed.doc) !== content; // 保存中に編集が入っていれば未保存のまま
+      F.mtime = (await r.json()).mtime;
+      F.conflict = false;
+      showConflict();
+      F.unsaved = serialize(F.doc) !== content; // 保存中に編集が入っていれば未保存のまま
     }
   } catch (e) {
-    S.error = e.message || String(e); // 失敗しても画面上の内容は保持。3秒後に再試行
-    saveTimer = setTimeout(() => save(), 3000);
+    F.saveError = e.message || String(e); // 失敗しても画面上の内容は保持。3秒後に再試行
+    F.timer = setTimeout(() => save(F), 3000);
   }
-  S.saving = false;
+  F.saving = false;
   setStatus();
-  if (S.unsaved && !S.error && !S.conflict) saveTimer = setTimeout(() => save(), 300);
+  if (F.unsaved && !F.saveError && !F.conflict) F.timer = setTimeout(() => save(F), 300);
 }
+const saveAll = (force = false) => Promise.all([...pages.values()].map((F) => save(F, force)));
 function showConflict() {
+  const F = [...pages.values()].find((p) => p.conflict);
+  if (!F) { banner.style.display = 'none'; return; }
   banner.style.display = 'block';
-  banner.innerHTML = 'このファイルは外部で変更されました。<button id="bReload">外部の内容を読み込む(自分の未保存の変更は破棄)</button><button id="bForce">自分の内容で上書き保存</button>';
-  $('#bReload').onclick = () => load(S.path, true);
-  $('#bForce').onclick = () => save(true);
+  banner.innerHTML = `「${esc(F.path)}」は外部で変更されました。<button id="bReload">外部の内容を読み込む(自分の未保存の変更は破棄)</button><button id="bForce">自分の内容で上書き保存</button>`;
+  $('#bReload').onclick = () => reloadPage(F);
+  $('#bForce').onclick = () => save(F, true);
 }
-statusEl.addEventListener('click', () => { if (S.error) save(); });
-window.addEventListener('beforeunload', (e) => { if (S.unsaved) e.preventDefault(); });
+statusEl.addEventListener('click', () => { [...pages.values()].forEach((F) => { if (F.saveError) save(F); }); });
+window.addEventListener('beforeunload', (e) => { if ([...pages.values()].some((F) => F.unsaved)) e.preventDefault(); });
 
-/* ---------- 読み込み・外部変更の検出 ---------- */
-const pathOf = (n) => {
+/* ================= ページの切り替え・外部変更 =================  */
+const pathOf = (n, F) => {
   const p = [];
-  for (let c = n; c;) { const f = S.ed.find(c); if (!f) break; p.unshift(f.index); c = f.parent; }
+  for (let c = n; c;) { const f = F.ed.find(c); if (!f) break; p.unshift(f.index); c = f.parent; }
   return p;
 };
-const nodeAt = (ed, p) => {
-  let list = ed.doc.roots, n = null;
+const nodeAt = (F, p) => {
+  let list = F.doc.roots, n = null;
   for (const i of p) { n = list[i]; if (!n) break; list = n.children; }
-  return n || ed.doc.roots[0] || null;
+  return n || F.doc.roots[0] || null;
 };
-async function load(path, keepSel = false) {
-  const keep = keepSel && S.ed && S.sel ? pathOf(S.sel) : null;
-  const r = await fetch(`/api/file?path=${enc(path)}`);
-  if (!r.ok) { S.note = '読み込み失敗'; setStatus(); return; }
+async function reloadPage(F) {
+  const selPath = S.sel && pageOf(S.sel) === F ? pathOf(S.sel, F) : null;
+  const hadMulti = [...S.multi].some((n) => pageOf(n) === F);
+  clearTimeout(F.timer);
+  const r = await fetch(`/api/file?path=${enc(F.path)}`);
+  if (!r.ok) return;
   const j = await r.json();
-  const doc = parse(j.content);
-  S.path = path; S.mtime = j.mtime; S.ed = new Editor(doc);
-  S.sel = keep ? nodeAt(S.ed, keep) : doc.roots[0] || null;
-  S.unsaved = false; S.error = null; S.conflict = false; S.editing = null;
-  input.style.display = 'none';
-  banner.style.display = 'none';
-  S.note = isMindmap(doc) ? '' : '※ type: mindmap が無いファイルです';
-  if (!keep) S.view = { x: 60, y: 60, k: 1 };
-  localStorage.setItem('mm.last', path);
-  fileSel.value = path;
+  adopt(F, j.content, j.mtime);
+  history.clear(); // 古い文書を指すUndo履歴は使えないので破棄する
+  if (selPath) S.sel = nodeAt(F, selPath);
+  if (hadMulti) S.multi = new Set();
+  showConflict();
   setStatus();
   render();
 }
-setInterval(async () => {
-  if (!S.path || S.saving) return;
-  try {
-    const r = await fetch(`/api/stat?path=${enc(S.path)}`);
-    if (!r.ok) return;
-    const { mtime } = await r.json();
-    if (mtime === S.mtime || S.conflict || drag) return; // ドラッグ中は次回の確認まで反映を保留
-    if (!S.unsaved && !S.editing) { await load(S.path, true); S.note = '外部の変更を反映しました'; setStatus(); }
-    else { S.conflict = true; showConflict(); setStatus(); }
-  } catch { /* サーバ停止中など。次回再試行 */ }
-}, 2000);
-
+async function openPage(path, push = true) {
+  if (S.editing) endEdit(true);
+  let F = pages.get(path);
+  if (!F || !F.doc) {
+    F = F ?? { path, loading: true, doc: null, ed: null, mtime: 0 };
+    pages.set(path, F);
+    await fetchInto(F);
+    if (!F.doc) { S.note = `開けませんでした: ${path}`; setStatus(); return; }
+  }
+  if (push && S.main && S.main.path !== path) S.nav.push(S.main.path);
+  history.clear(); // ページ移動後に、別ページの編集を取り消してしまわないようにする
+  S.main = F;
+  S.sel = F.doc.roots[0] ?? null; S.multi = new Set(); S.editing = null; S.drag = null;
+  input.style.display = 'none';
+  S.note = isMindmap(F.doc) ? '' : '※ type: mindmap が無いファイルです';
+  S.view = { x: 60, y: 60, k: 1 };
+  localStorage.setItem('mm.last', path);
+  if (!files.includes(path)) await refreshFiles();
+  fileSel.value = path;
+  $('#backBtn').disabled = !S.nav.length;
+  setStatus();
+  render();
+}
+async function goBack() {
+  while (S.nav.length) {
+    const p = S.nav.pop();
+    if (files.includes(p)) { await openPage(p, false); break; }
+  }
+  $('#backBtn').disabled = !S.nav.length;
+}
+async function createPage(rel) {
+  const title = rel.replace(/\.md$/i, '').split('/').pop();
+  const r = await fetch(`/api/file?path=${enc(rel)}`, { method: 'PUT', body: `---\ntype: mindmap\n---\n# ${title}\n` });
+  if (r.status === 409) { alert('同名のファイルが既にあります'); return false; }
+  if (!r.ok) { alert('作成に失敗しました'); return false; }
+  await refreshFiles(rel);
+  await openPage(rel);
+  return true;
+}
+function openLink(it) {
+  if (it.res) return openPage(it.res.path);
+  if (confirm(`「${it.link.target}」はまだありません。作成して開きますか?`)) return createPage(pagePathFor(it.link.target));
+  return null;
+}
+let lastFilesKey = '';
 async function refreshFiles(select) {
-  const files = await (await fetch('/api/files')).json();
+  try {
+    files = await (await fetch('/api/files')).json();
+  } catch { return files; }
   fileSel.innerHTML = files.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
-  if (select) fileSel.value = select;
+  if (select) fileSel.value = select; else if (S.main) fileSel.value = S.main.path;
+  const key = files.join('\n');
+  if (key !== lastFilesKey) {
+    lastFilesKey = key;
+    for (const [p, F] of pages) if (F.error && files.includes(p)) pages.delete(p); // 作られたファイルは読み直せるようにする
+    if (S.main) render(); // リンクの解決結果が変わる
+  }
   return files;
 }
-fileSel.addEventListener('change', async () => {
-  await save();
-  if (S.unsaved) { fileSel.value = S.path; return; }
-  await load(fileSel.value);
-  fileSel.blur();
-});
+let tick = 0;
+setInterval(async () => {
+  tick++;
+  for (const F of [...pages.values()]) {
+    if (!F.doc || F.saving || F.conflict) continue;
+    if (drag || band || (S.editing && pageOf(S.editing.node) === F)) continue; // 操作中は次回に回す
+    try {
+      const r = await fetch(`/api/stat?path=${enc(F.path)}`);
+      if (!r.ok) continue;
+      const { mtime } = await r.json();
+      if (mtime === F.mtime) continue;
+      if (F.unsaved) { F.conflict = true; showConflict(); } // 未保存の編集がある → 利用者に選んでもらう
+      else { await reloadPage(F); S.note = `外部の変更を反映しました: ${F.path}`; }
+      setStatus();
+    } catch { /* サーバ停止中など。次回再試行 */ }
+  }
+  if (tick % 2 === 0) refreshFiles();
+}, 2000);
+fileSel.addEventListener('change', async () => { const p = fileSel.value; fileSel.blur(); await openPage(p); });
 $('#new').addEventListener('click', async () => {
   let name = prompt('新しいファイル名(例: 設備保全 / 分析/手法)');
   if (!name) return;
   name = name.trim();
   if (!name.toLowerCase().endsWith('.md')) name += '.md';
-  const title = name.replace(/\.md$/i, '').split('/').pop();
-  const r = await fetch(`/api/file?path=${enc(name)}`, { method: 'PUT', body: `---\ntype: mindmap\n---\n# ${title}\n` });
-  if (r.status === 409) { alert('同名のファイルが既にあります'); return; }
-  if (!r.ok) { alert('作成に失敗しました'); return; }
-  await save();
-  await refreshFiles(name);
-  await load(name);
+  await createPage(name);
 });
 $('#helpBtn').addEventListener('click', () => help.showModal());
+$('#backBtn').addEventListener('click', goBack);
 
-/* ---------- 操作 ---------- */
-function act(fn) { const r = fn(); touch(); render(); return r; }
-function select(n) { S.sel = n; render(); if (n) ensureVisible(n); }
+/* ================= 編集操作 =================  */
+function select(n) { S.sel = n; S.multi = new Set(); render(); if (n) ensureVisible(n); }
+function setSelection(set, primary) {
+  S.multi = set.size > 1 ? set : new Set();
+  S.sel = set.has(primary) ? primary : ([...set][0] ?? null);
+  render();
+}
+function pruneSel() {
+  const alive = (n) => !!pageOf(n)?.ed.find(n);
+  S.multi = new Set([...S.multi].filter(alive));
+  if (S.multi.size < 2) S.multi = new Set();
+  if (!S.sel || !alive(S.sel)) S.sel = [...S.multi][0] ?? S.main.doc.roots[0] ?? null;
+}
+function groupByPage(nodes) {
+  const g = new Map();
+  for (const n of nodes) { const F = pageOf(n); if (F) g.set(F, [...(g.get(F) ?? []), n]); }
+  return g;
+}
+function flash(msg) {
+  S.note = msg;
+  setStatus();
+  setTimeout(() => { if (S.note === msg) { S.note = ''; setStatus(); } }, 3500);
+}
+function mutate(F, fn) { const r = fn(); touch(F); render(); return r; }
+function addChildTo(n) {
+  const parent = itemOf(n)?.childParent ?? n; // 展開中のリンクノードなら、リンク先ページのルートに追加する
+  const F = pageOf(parent);
+  const c = F.ed.addChild(parent);
+  owner.set(c, F);
+  touch(F);
+  startEdit(c, true);
+}
+function addSiblingOf(n) {
+  const F = pageOf(n);
+  const s = F.ed.addSibling(n);
+  if (!s) return;
+  owner.set(s, F);
+  touch(F);
+  startEdit(s, true);
+}
+function deleteSelected() {
+  const groups = groupByPage(selNodes());
+  let next = null, done = 0;
+  for (const [F, nodes] of groups) {
+    const r = F.ed.removeMany(nodes);
+    if (r) { next = r; done++; touch(F); }
+  }
+  if (!done) return;
+  if (done > 1) history.merge(done); // 複数ファイルにまたがる削除も、1回のUndoで戻す
+  S.multi = new Set();
+  S.sel = next;
+  render();
+  ensureVisible(next);
+}
+function toggleExpand(n) {
+  const it = itemOf(n);
+  if (!it?.link) return;
+  if (!it.res) { flash('リンク先がありません(Ctrl+クリックで作成できます)'); return; }
+  mutate(pageOf(n), () => pageOf(n).ed.toggleExpand(n));
+}
+function makeSummary() {
+  const nodes = selNodes();
+  const groups = groupByPage(nodes);
+  const s = groups.size === 1 ? [...groups.keys()][0].ed.createSummary(nodes) : null;
+  if (!s) { flash('要約は、同じ親を持つノードを選んでから作成してください'); return; }
+  const F = [...groups.keys()][0];
+  owner.set(s, F);
+  touch(F);
+  startEdit(s, true);
+}
+$('#sumBtn').addEventListener('click', makeSummary);
+function doUndoRedo(redo) {
+  const c = redo ? history.redo() : history.undo();
+  if (!c) return;
+  touchOwners(c);
+  pruneSel();
+  render();
+}
 
 function startEdit(n, isNew = false) {
   S.sel = n;
+  S.multi = new Set();
   S.editing = { node: n, isNew, old: n.text };
   render();
   ensureVisible(n);
@@ -231,7 +480,9 @@ function startEdit(n, isNew = false) {
   if (!isNew) input.select();
 }
 function positionInput() {
-  const n = S.editing.node, b = boxes.get(n), { x, y, k } = S.view;
+  const n = S.editing.node, b = itemOf(n);
+  if (!b) return;
+  const { x, y, k } = S.view;
   const r = svg.getBoundingClientRect(), pr = svg.parentElement.getBoundingClientRect();
   const w = Math.max(b.w, 140) * k, h = Math.max(b.h, 32) * k;
   Object.assign(input.style, {
@@ -246,18 +497,18 @@ function endEdit(commit) {
   input.style.display = 'none';
   input.blur(); // フォーカスを残すと、次のキー操作が画面側に届かない
   const text = input.value.replace(/[\r\n]+/g, ' ');
-  const ed = S.ed;
+  const F = pageOf(e.node);
   if (e.isNew && (!commit || text.trim() === '')) {
-    const parent = ed.find(e.node)?.parent ?? null;
-    ed.undo(); // 空の新規ノードは作らない
-    S.sel = parent ?? ed.doc.roots[0] ?? null;
-    touch(); render();
+    const parent = F.ed.find(e.node)?.parent ?? null;
+    history.undo(); // 空の新規ノードは作らない
+    S.sel = e.node.targets?.[0] ?? parent ?? S.main.doc.roots[0] ?? null;
+    touch(F); render();
     return null;
   }
   if (commit && text !== e.old && text.trim() !== '') {
-    ed.setText(e.node, text);
-    if (e.isNew) ed.history.merge(2); // 「追加+入力」を1回のUndoにまとめる
-    touch();
+    F.ed.setText(e.node, text);
+    if (e.isNew) history.merge(2); // 「追加+入力」を1回のUndoにまとめる
+    touch(F);
   }
   render();
   return e.node;
@@ -270,48 +521,84 @@ input.addEventListener('keydown', (e) => {
   else if (e.key === 'Tab') {
     e.preventDefault();
     const n = endEdit(true);
-    if (n) { const c = S.ed.addChild(n); touch(); startEdit(c, true); }
+    if (n && !isSummary(n)) addChildTo(n);
   }
 });
 input.addEventListener('blur', () => { if (S.editing) endEdit(true); });
 
+/* ---- 矢印キー: 表示されているツリー(展開内容を含む)に沿って移動する ---- */
+function navigate(n, dir) {
+  const it = itemOf(n);
+  if (!it) return n;
+  if (isSummary(n)) {
+    if (dir !== 'left') return n;
+    return n.targets.find((t) => itemOf(t)) ?? it.parent?.n ?? n;
+  }
+  if (dir === 'left') return it.parent?.n ?? n;
+  if (dir === 'right') return it.kids[0]?.n ?? n;
+  const flat = items.filter((i) => !isSummary(i.n));
+  const i = flat.indexOf(it), step = dir === 'up' ? -1 : 1;
+  for (let j = i + step; j >= 0 && j < flat.length; j += step) if (flat[j].depth === it.depth) return flat[j].n;
+  return n;
+}
+
+/* ================= キーボード =================  */
+let spaceDown = false, spaceUsed = false;
 document.addEventListener('keydown', (e) => {
   if (e.isComposing || e.keyCode === 229) return;
   const tag = e.target.tagName;
-  if (S.editing || tag === 'SELECT' || help.open || !S.ed) return;
+  if (S.editing || tag === 'SELECT' || help.open || !S.main) return;
   if (drag) { if (e.key === 'Escape') { e.preventDefault(); cancelDrag(); } return; }
-  const ed = S.ed, n = S.sel, mod = e.ctrlKey || e.metaKey;
+  const n = S.sel, mod = e.ctrlKey || e.metaKey;
   const stop = () => e.preventDefault();
+  if (e.altKey && e.key === 'ArrowLeft') { stop(); goBack(); return; }
   if (mod) {
     const k = e.key.toLowerCase();
-    if (k === 'z') { stop(); if (e.shiftKey ? ed.redo() : ed.undo()) { touch(); if (!ed.find(S.sel)) S.sel = ed.doc.roots[0]; render(); } }
-    else if (k === 'y') { stop(); if (ed.redo()) { touch(); if (!ed.find(S.sel)) S.sel = ed.doc.roots[0]; render(); } }
-    else if (k === 's') { stop(); save(true); }
+    if (k === 'z') { stop(); doUndoRedo(e.shiftKey); }
+    else if (k === 'y') { stop(); doUndoRedo(true); }
+    else if (k === 's') { stop(); saveAll(true); }
     else if (k === '0') { stop(); S.view = { x: 60, y: 60, k: 1 }; applyView(); }
+    else if (k === 'a') { stop(); const all = items.map((i) => i.n); setSelection(new Set(all), all[0]); }
+    else if (e.key === ']') { stop(); makeSummary(); }
+    else if (e.key === 'Enter') { stop(); const it = n && itemOf(n); if (it?.link) openLink(it); }
+    return;
+  }
+  if (e.key === ' ') { // Space: 押している間はパン用、離したときにドラッグしていなければ編集開始
+    stop();
+    if (!e.repeat) { spaceDown = true; spaceUsed = false; svg.style.cursor = 'grab'; }
     return;
   }
   if (e.key === 'F1') { stop(); help.showModal(); return; }
-  if (e.key === 'Escape') { S.sel = null; render(); return; }
-  if (!n) { if (e.key.startsWith('Arrow') || e.key === 'Tab') { stop(); select(ed.doc.roots[0]); } return; }
+  if (e.key === 'Escape') { S.sel = null; S.multi = new Set(); render(); return; }
+  if (!n) { if (e.key.startsWith('Arrow') || e.key === 'Tab') { stop(); select(S.main.doc.roots[0]); } return; }
   switch (e.key) {
-    case 'Tab': { stop(); const c = ed.addChild(n); touch(); startEdit(c, true); break; }
-    case 'Enter': { stop(); const s = ed.addSibling(n); if (s) { touch(); startEdit(s, true); } break; }
-    case 'F2': case ' ': stop(); startEdit(n); break;
-    case 'ArrowUp': stop(); select(ed.navigate(n, 'up')); break;
-    case 'ArrowDown': stop(); select(ed.navigate(n, 'down')); break;
-    case 'ArrowLeft': stop(); select(ed.navigate(n, 'left')); break;
-    case 'ArrowRight': stop(); select(ed.navigate(n, 'right')); break;
-    case 'Delete': case 'Backspace': { stop(); const next = ed.remove(n); if (next) { S.sel = next; touch(); render(); ensureVisible(next); } break; }
-    case '/': stop(); act(() => ed.toggleFold(n)); break;
+    case 'Tab': stop(); if (!isSummary(n)) addChildTo(n); break;
+    case 'Enter': stop(); addSiblingOf(n); break;
+    case 'F2': stop(); startEdit(n); break;
+    case 'ArrowUp': stop(); select(navigate(n, 'up')); break;
+    case 'ArrowDown': stop(); select(navigate(n, 'down')); break;
+    case 'ArrowLeft': stop(); select(navigate(n, 'left')); break;
+    case 'ArrowRight': stop(); select(navigate(n, 'right')); break;
+    case 'Delete': case 'Backspace': stop(); deleteSelected(); break;
+    case '/': stop(); mutate(pageOf(n), () => pageOf(n).ed.toggleFold(n)); break;
+    case 'e': case 'E': stop(); toggleExpand(n); break;
     default:
   }
 });
+document.addEventListener('keyup', (e) => {
+  if (e.key !== ' ' || !spaceDown) return;
+  spaceDown = false;
+  svg.style.cursor = '';
+  if (!spaceUsed && !S.editing && !drag && S.sel && !help.open) startEdit(S.sel);
+});
+window.addEventListener('blur', () => { spaceDown = false; svg.style.cursor = ''; });
 
-/* ---------- マウス ---------- */
-let pan = null;      // 空白ドラッグによるパン
+/* ================= マウス =================  */
+let pan = null;      // Space+ドラッグ / 中ボタンドラッグによるパン
 let press = null;    // ノード上で押下中(5px動いたらドラッグ開始)
 let drag = null;     // ドラッグ中のノード移動
 let ov = null;       // ドラッグ中の表示用オーバーレイ
+let band = null;     // 空白ドラッグによる範囲選択
 let lastClick = { n: null, t: 0 };
 const NS = 'http://www.w3.org/2000/svg';
 const subtreeSet = (n, o = new Set()) => { o.add(n); n.children.forEach((c) => subtreeSet(c, o)); return o; };
@@ -321,9 +608,24 @@ const toView = (e) => {
 };
 const ZONE_LABEL = { child: '子ノードにする', before: '前に挿入', after: '後ろに挿入' };
 
+/** ドロップ位置の計画。別ファイルのノードをまたぐ移動は(意図しない移動・複製を防ぐため)行わない。 */
+function planFor(nodes, tgtItem, zone) {
+  const tgt = zone === 'child' && tgtItem.exp?.state === 'ok' ? tgtItem.exp.root : tgtItem.n; // 展開中のリンクへの「子」はリンク先ページに入る
+  const F = pageOf(tgt);
+  if (!F || nodes.some((m) => pageOf(m) !== F)) return { cross: true };
+  const plan = F.ed.planDropMany(nodes, tgt, zone);
+  return plan ? { ...plan, F } : null;
+}
 function startDrag() {
-  drag = { n: press.n, off: press.off, plan: null, target: null };
-  S.drag = { nodes: subtreeSet(press.n) }; // 移動元(子孫ごと)を薄く表示
+  const movers = S.multi.has(press.n) ? [...S.multi] : [press.n];
+  const dim = new Set();
+  let count = 0;
+  for (const [F, nodes] of groupByPage(movers)) {
+    for (const t of F.ed.topLevel(nodes).filter((x) => !isSummary(x))) { subtreeSet(t, dim); count++; }
+  }
+  if (!count) { press = null; return; }
+  drag = { n: press.n, item: press.item, nodes: movers, count, off: press.off, plan: null, target: null };
+  S.drag = { nodes: dim }; // 移動元(子孫ごと)を薄く表示
   render();
   ov = document.createElementNS(NS, 'g');
   ov.setAttribute('pointer-events', 'none');
@@ -331,31 +633,28 @@ function startDrag() {
   svg.classList.add('dragging');
 }
 function updateDrag(e) {
-  const p = toView(e), b0 = boxes.get(drag.n);
-  let target = null;
-  for (const n of ids) {
-    const b = boxes.get(n);
-    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y - b.h / 2 && p.y <= b.y + b.h / 2) { target = n; break; }
-  }
+  const p = toView(e), b0 = drag.item;
+  const target = items.find((b) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y - b.h / 2 && p.y <= b.y + b.h / 2) ?? null;
   let plan = null;
   if (target) {
-    const b = boxes.get(target);
-    plan = S.ed.planDrop(drag.n, target, S.ed.dropZone((p.y - (b.y - b.h / 2)) / b.h));
+    plan = planFor(drag.nodes, target, dropZone((p.y - (target.y - target.h / 2)) / target.h));
   }
-  drag.target = target; drag.plan = plan;
+  drag.target = target; drag.plan = plan && !plan.cross ? plan : null;
   let h = '';
-  if (target && plan) {
-    const b = boxes.get(target);
-    if (plan.zone === 'child') h += `<rect x="${b.x - 4}" y="${b.y - b.h / 2 - 4}" width="${b.w + 8}" height="${b.h + 8}" rx="11" fill="none" stroke="#0b6bcb" stroke-width="3" stroke-dasharray="6 4"/>`;
-    else { const ly = plan.zone === 'before' ? b.y - b.h / 2 - GY / 2 : b.y + b.h / 2 + GY / 2; h += `<line x1="${b.x}" x2="${b.x + b.w}" y1="${ly}" y2="${ly}" stroke="#0b6bcb" stroke-width="4" stroke-linecap="round"/>`; }
+  if (target && drag.plan) {
+    if (plan.zone === 'child') h += `<rect x="${target.x - 4}" y="${target.y - target.h / 2 - 4}" width="${target.w + 8}" height="${target.h + 8}" rx="11" fill="none" stroke="#0b6bcb" stroke-width="3" stroke-dasharray="6 4"/>`;
+    else { const ly = plan.zone === 'before' ? target.y - target.h / 2 - GY / 2 : target.y + target.h / 2 + GY / 2; h += `<line x1="${target.x}" x2="${target.x + target.w}" y1="${ly}" y2="${ly}" stroke="#0b6bcb" stroke-width="4" stroke-linecap="round"/>`; }
   }
   const lines = b0.lines.map((l, li) => `<text x="${PADX}" y="${PADY + LH * li + 15}">${esc(l)}</text>`).join('');
   h += `<g class="nd ghost" style="--c:#0b6bcb" opacity=".85" transform="translate(${p.x - drag.off.x} ${p.y - drag.off.y})"><rect width="${b0.w}" height="${b0.h}" rx="8"/>${lines}</g>`;
-  const label = target ? (plan ? ZONE_LABEL[plan.zone] : '移動できません') : '';
+  const cnt = drag.count > 1 ? ` (${drag.count}件)` : '';
+  let label = '';
+  if (target) label = drag.plan ? ZONE_LABEL[plan.zone] + cnt : plan?.cross ? '別ファイルへは移動できません' : '移動できません';
   if (label) h += `<text class="dlabel" x="${p.x + 14}" y="${p.y + 28}">${esc(label)}</text>`;
   ov.innerHTML = h;
-  svg.style.cursor = target && !plan ? 'not-allowed' : '';
+  svg.style.cursor = target && !drag.plan ? 'not-allowed' : '';
 }
+const dropZone = (relY) => (relY < 0.25 ? 'before' : relY > 0.75 ? 'after' : 'child');
 function endDragState() {
   drag = null; press = null; ov = null; S.drag = null;
   svg.classList.remove('dragging');
@@ -363,56 +662,93 @@ function endDragState() {
 }
 function cancelDrag() { endDragState(); render(); }
 function finishDrag() {
-  const { n, plan } = drag;
+  const { nodes, plan } = drag;
   endDragState();
-  if (plan) { // 空白や不可の場所へのドロップは何も変更しない
-    S.ed.move(n, plan.parent, plan.index);
-    S.sel = n;
-    touch();
-  }
-  render();
-  if (plan) ensureVisible(n);
+  if (!plan) { render(); return; } // 空白や不可の場所へのドロップは何も変更しない
+  const moved = plan.F.ed.moveMany(nodes, plan.parent, plan.index);
+  if (moved) { touch(plan.F); setSelection(new Set(moved), moved[0]); ensureVisible(moved[0]); } else render();
+}
+function updateBand(e) {
+  const dx = e.clientX - band.x0, dy = e.clientY - band.y0;
+  if (!band.moved && Math.hypot(dx, dy) < 4) return;
+  band.moved = true;
+  const pr = svg.parentElement.getBoundingClientRect();
+  const l = Math.min(band.x0, e.clientX), t = Math.min(band.y0, e.clientY), w = Math.abs(dx), h = Math.abs(dy);
+  Object.assign(bandEl.style, { display: 'block', left: `${l - pr.left}px`, top: `${t - pr.top}px`, width: `${w}px`, height: `${h}px` });
+  const a = toView({ clientX: l, clientY: t }), c = toView({ clientX: l + w, clientY: t + h });
+  const hits = new Set(band.base);
+  for (const b of items) if (b.x <= c.x && b.x + b.w >= a.x && b.y - b.h / 2 <= c.y && b.y + b.h / 2 >= a.y) hits.add(b.n);
+  const key = [...hits].map((n) => items.findIndex((i) => i.n === n)).join(',');
+  if (key !== band.key) { band.key = key; setSelection(hits, [...hits][0]); }
+}
+function startPan(e) {
+  pan = { x: e.clientX, y: e.clientY, vx: S.view.x, vy: S.view.y };
+  svg.setPointerCapture(e.pointerId);
+  svg.classList.add('panning');
 }
 
 svg.addEventListener('mousedown', (e) => e.preventDefault()); // 既定のフォーカス移動を止める(編集欄がすぐ閉じる問題の原因)
 svg.addEventListener('pointerdown', (e) => {
+  if (e.button === 2) return;
   if (S.editing) endEdit(true);
+  if (e.button === 1 || spaceDown) { spaceUsed = true; startPan(e); return; }
   const g = e.target.closest('.nd');
   if (g) {
-    const n = ids[Number(g.dataset.i)];
-    if (e.target.closest('[data-fold]')) { S.sel = n; act(() => S.ed.toggleFold(n)); return; }
+    const it = items[Number(g.dataset.i)], n = it.n;
+    if (e.target.closest('[data-expand]')) { S.sel = n; toggleExpand(n); return; }
+    if (e.target.closest('[data-fold]')) { S.sel = n; mutate(pageOf(n), () => pageOf(n).ed.toggleFold(n)); return; }
+    if ((e.ctrlKey || e.metaKey) && it.link) { lastClick = { n: null, t: 0 }; S.sel = n; openLink(it); return; } // Ctrl+クリック: リンク先ページを開く
+    if (e.ctrlKey || e.metaKey || e.shiftKey) { // 選択の追加・解除
+      const cur = new Set(selNodes());
+      if (cur.has(n)) cur.delete(n); else cur.add(n);
+      lastClick = { n: null, t: 0 };
+      setSelection(cur, n);
+      return;
+    }
     const now = Date.now(); // 描画で要素が作り直されるため、dblclickイベントに頼らず自前で判定
     if (lastClick.n === n && now - lastClick.t < 500) { lastClick = { n: null, t: 0 }; startEdit(n); return; }
     lastClick = { n, t: now };
-    S.sel = n; render(); // マウス選択では自動スクロールしない(押した位置の下で画面が動くのを防ぐ)
-    if (S.ed.find(n)?.parent) { // ルートはドラッグ移動できない
-      const p = toView(e), b = boxes.get(n);
-      press = { n, x: e.clientX, y: e.clientY, off: { x: p.x - b.x, y: p.y - (b.y - b.h / 2) } };
+    const inGroup = S.multi.size > 1 && S.multi.has(n);
+    if (inGroup) { S.sel = n; render(); } else setSelection(new Set([n]), n); // 選択済みグループ上の押下は、ドラッグに備えて選択を保つ
+    const f = pageOf(n)?.ed.find(n);
+    if (f?.parent && !isSummary(n)) { // 主ページのルートと要約はドラッグ移動できない
+      const p = toView(e), it2 = itemOf(n);
+      press = { n, item: it2, x: e.clientX, y: e.clientY, collapse: inGroup, off: { x: p.x - it2.x, y: p.y - (it2.y - it2.h / 2) } };
       svg.setPointerCapture(e.pointerId);
     }
     return;
   }
-  pan = { x: e.clientX, y: e.clientY, vx: S.view.x, vy: S.view.y, moved: false };
+  band = { x0: e.clientX, y0: e.clientY, base: e.ctrlKey || e.metaKey || e.shiftKey ? new Set(selNodes()) : new Set(), moved: false, key: '' };
   svg.setPointerCapture(e.pointerId);
-  svg.classList.add('panning');
 });
 svg.addEventListener('pointermove', (e) => {
-  if (press && !drag && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 5) startDrag();
+  if (press && !drag && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 5) { press.moved = true; startDrag(); }
   if (drag) { updateDrag(e); return; }
-  if (!pan) return;
-  if (Math.abs(e.clientX - pan.x) + Math.abs(e.clientY - pan.y) > 3) pan.moved = true;
-  S.view.x = pan.vx + e.clientX - pan.x;
-  S.view.y = pan.vy + e.clientY - pan.y;
-  applyView();
+  if (band) { updateBand(e); return; }
+  if (pan) {
+    S.view.x = pan.vx + e.clientX - pan.x;
+    S.view.y = pan.vy + e.clientY - pan.y;
+    applyView();
+  }
 });
 svg.addEventListener('pointerup', () => {
   if (drag) { finishDrag(); return; }
+  if (press?.collapse && !press.moved) setSelection(new Set([press.n]), press.n); // グループ上の単なるクリックは単独選択に戻す
   press = null;
-  if (pan && !pan.moved && S.sel) { S.sel = null; render(); } // 空白クリックで選択解除
+  if (band) {
+    bandEl.style.display = 'none';
+    if (!band.moved && !band.base.size) { S.sel = null; S.multi = new Set(); render(); } // 空白クリックで選択解除
+    band = null;
+  }
   pan = null;
   svg.classList.remove('panning');
 });
-svg.addEventListener('pointercancel', () => { if (drag) cancelDrag(); press = null; pan = null; svg.classList.remove('panning'); });
+svg.addEventListener('pointercancel', () => {
+  if (drag) cancelDrag();
+  press = null; pan = null; band = null;
+  bandEl.style.display = 'none';
+  svg.classList.remove('panning');
+});
 svg.addEventListener('wheel', (e) => {
   e.preventDefault();
   const v = S.view;
@@ -427,11 +763,11 @@ svg.addEventListener('wheel', (e) => {
   applyView();
 }, { passive: false });
 
-/* ---------- 起動 ---------- */
+/* ================= 起動 =================  */
 (async () => {
-  const files = await refreshFiles();
+  await refreshFiles();
   const last = localStorage.getItem('mm.last');
   const first = files.includes(last) ? last : files[0];
-  if (first) await load(first);
-  else { statusEl.textContent = 'vault に .md ファイルがありません(「新規」で作成)'; }
+  if (first) await openPage(first, false);
+  else statusEl.textContent = 'vault に .md ファイルがありません(「新規」で作成)';
 })();

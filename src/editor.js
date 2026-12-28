@@ -1,6 +1,7 @@
 // Node operations on a parsed document. UI-independent. Every mutation is an undoable command.
 // Methods that change structure return the node the UI should select next (or null if refused).
 import { History } from './history.js';
+import { isSummary } from './markdown.js';
 
 export function makeNode(text = '') {
   return { text, level: 0, raw: null, dirty: true, meta: {}, note: [], children: [] };
@@ -13,9 +14,9 @@ const subtree = (n, out = []) => {
 };
 
 export class Editor {
-  constructor(doc) {
+  constructor(doc, history = new History()) {
     this.doc = doc;
-    this.history = new History();
+    this.history = history;
   }
 
   /** @returns {{parent:object|null, list:object[], index:number}|null} */
@@ -30,6 +31,7 @@ export class Editor {
   }
 
   #run(cmd) {
+    cmd.owner = this;
     cmd.do();
     this.history.push(cmd);
   }
@@ -67,16 +69,127 @@ export class Editor {
     return n;
   }
 
-  /** Delete: remove the node with its subtree. The root cannot be deleted. Returns node to select. */
-  remove(node) {
-    const f = this.find(node);
-    if (!f || !f.parent) return null;
-    const next = f.list[f.index + 1] ?? f.list[f.index - 1] ?? f.parent;
+  #order() {
+    const m = new Map();
+    let i = 0;
+    const w = (ns) => ns.forEach((n) => { m.set(n, i++); w(n.children); });
+    w(this.doc.roots);
+    return m;
+  }
+
+  /** 選択ノード群から、ルートと「選択済みノードの子孫」を除いた最上位ノードを文書順で返す。 */
+  topLevel(nodes) {
+    const set = new Set(nodes);
+    const order = this.#order();
+    return [...set]
+      .filter((n) => {
+        const f = this.find(n);
+        if (!f || !f.parent) return false;
+        // ルート(操作対象外)が選択に含まれていても、その子孫を除外しない
+        for (let p = f.parent; p; p = this.find(p)?.parent) if (set.has(p) && this.find(p)?.parent) return false;
+        return true;
+      })
+      .sort((a, b) => order.get(a) - order.get(b));
+  }
+
+  // 対象が全ていなくなった要約ノード(list内)を返す
+  #orphans(list, gone) {
+    return list.filter((s) => isSummary(s) && !gone.has(s) && s.targets.every((t) => gone.has(t) || !list.includes(t)));
+  }
+
+  /** Delete: 選択ノードを子孫ごと削除(ルートは不可)。対象を失った要約ノードも同時に消す。選択すべきノードを返す。 */
+  removeMany(nodes) {
+    const tops = this.topLevel(nodes);
+    if (!tops.length) return null;
+    const gone = new Set(tops);
+    const order = this.#order();
+    const orphans = [];
+    for (const l of new Set(tops.map((n) => this.find(n).list))) orphans.push(...this.#orphans(l, gone));
+    const entries = [...tops, ...orphans]
+      .map((n) => { const f = this.find(n); return { node: n, list: f.list, index: f.index }; })
+      .sort((a, b) => order.get(a.node) - order.get(b.node));
+    const all = new Set(entries.map((e) => e.node));
+    const fl = this.find(tops.at(-1));
+    let next = null;
+    for (let i = fl.index + 1; i < fl.list.length && !next; i++) if (!all.has(fl.list[i])) next = fl.list[i];
+    for (let i = fl.index - 1; i >= 0 && !next; i--) if (!all.has(fl.list[i])) next = fl.list[i];
+    next ??= fl.parent;
     this.#run({
-      do: () => f.list.splice(f.list.indexOf(node), 1),
-      undo: () => f.list.splice(f.index, 0, node),
+      do: () => [...entries].reverse().forEach((e) => e.list.splice(e.list.indexOf(e.node), 1)),
+      undo: () => entries.forEach((e) => e.list.splice(e.index, 0, e.node)),
     });
     return next;
+  }
+
+  remove(node) { return this.removeMany([node]); }
+
+  /**
+   * 要約ノードを作る。選択ノードは同じ親の子であること。最初〜最後の対象の間(通常の子)を覆い、
+   * 最後の対象の直後に挿入する。作成できなければ null。
+   */
+  createSummary(nodes) {
+    const tops = this.topLevel(nodes).filter((n) => !isSummary(n));
+    if (!tops.length) return null;
+    const f0 = this.find(tops[0]);
+    if (!tops.every((n) => this.find(n).list === f0.list)) return null;
+    const list = f0.list;
+    const idx = tops.map((n) => list.indexOf(n));
+    const lo = Math.min(...idx), hi = Math.max(...idx);
+    const s = makeNode('');
+    s.targets = list.slice(lo, hi + 1).filter((n) => !isSummary(n));
+    this.#run(this.#insertCmd(f0.parent, hi + 1, s));
+    return s;
+  }
+
+  /** 複数ノードをまとめて newParent の index 位置(移動前の並びでの位置)へ移す。順序は文書順を維持。 */
+  moveMany(nodes, newParent, index = newParent.children.length) {
+    const tops = this.topLevel(nodes).filter((n) => !isSummary(n));
+    if (!tops.length || isSummary(newParent)) return null;
+    const all = tops.flatMap((n) => subtree(n));
+    if (all.includes(newParent)) return null; // 循環
+    const to = newParent.children;
+    const order = this.#order();
+    const ents = tops.map((n) => { const f = this.find(n); return { node: n, list: f.list, index: f.index }; });
+    const inTo = ents.filter((e) => e.list === to);
+    let idx = index - inTo.filter((e) => e.index < index).length;
+    idx = Math.max(0, Math.min(idx, to.length - inTo.length));
+    if (inTo.length === ents.length && ents.every((e, i) => e.index === idx + i)) return tops; // 位置不変
+    const gone = new Set(tops);
+    const orphanEnts = [];
+    for (const l of new Set(ents.map((e) => e.list))) {
+      if (l === to) continue;
+      for (const o of this.#orphans(l, gone)) orphanEnts.push({ node: o, list: l, index: l.indexOf(o) });
+    }
+    const removal = [...ents, ...orphanEnts].sort((a, b) => order.get(a.node) - order.get(b.node));
+    const prevDirty = all.map((n) => n.dirty);
+    const wasFold = newParent.meta.fold;
+    const pDirty = newParent.dirty;
+    this.#run({
+      do: () => {
+        [...removal].reverse().forEach((e) => e.list.splice(e.list.indexOf(e.node), 1));
+        if (wasFold) { delete newParent.meta.fold; newParent.dirty = true; }
+        to.splice(idx, 0, ...tops);
+        all.forEach((n) => { n.dirty = true; });
+      },
+      undo: () => {
+        tops.forEach((n) => to.splice(to.indexOf(n), 1));
+        removal.forEach((e) => e.list.splice(e.index, 0, e.node));
+        all.forEach((n, i) => { n.dirty = prevDirty[i]; });
+        if (wasFold) { newParent.meta.fold = wasFold; newParent.dirty = pDirty; }
+      },
+    });
+    return tops;
+  }
+
+  /** 複数ノード版のドロップ判定。planDrop と同じ規則。 */
+  planDropMany(nodes, target, zone) {
+    const tops = this.topLevel(nodes).filter((n) => !isSummary(n));
+    if (!tops.length || isSummary(target)) return null;
+    if (tops.some((n) => subtree(n).includes(target))) return null;
+    const t = this.find(target);
+    if (!t) return null;
+    if (zone === 'child' || !t.parent) return { parent: target, index: target.children.length, zone: 'child' };
+    return { parent: t.parent, index: zone === 'before' ? t.index : t.index + 1, zone };
   }
 
   /** Move `node` (with subtree) under `newParent` before position `index` (default: last). */
@@ -120,6 +233,7 @@ export class Editor {
   planDrop(node, target, zone) {
     const from = this.find(node);
     if (!from || !from.parent) return null; // ルートは移動不可
+    if (isSummary(node) || isSummary(target)) return null; // 要約ノードは自動配置のため移動・受け皿にしない
     if (subtree(node).includes(target)) return null; // 自分自身・子孫の上は不可(循環)
     const t = this.find(target);
     if (!t) return null;
@@ -149,6 +263,17 @@ export class Editor {
     return node;
   }
 
+  /** リンク先ページの展開/非展開(<!-- mm:expand --> として保存される)。 */
+  toggleExpand(node) {
+    const was = node.meta.expand;
+    const wasDirty = node.dirty;
+    this.#run({
+      do: () => { if (was) delete node.meta.expand; else node.meta.expand = true; node.dirty = true; },
+      undo: () => { if (was) node.meta.expand = was; else delete node.meta.expand; node.dirty = wasDirty; },
+    });
+    return node;
+  }
+
   /** Visible nodes in display order (children of folded nodes are skipped). */
   visible(nodes = this.doc.roots, depth = 0, out = []) {
     for (const n of nodes) {
@@ -158,11 +283,14 @@ export class Editor {
     return out;
   }
 
-  /** Arrow keys. left=parent, right=first child, up/down=previous/next visible node of the same depth. */
+  /** Arrow keys. left=parent(要約ならその対象), right=first child, up/down=previous/next visible node of the same depth. */
   navigate(node, dir) {
+    if (isSummary(node)) {
+      return dir === 'left' ? node.targets.find((t) => this.find(t)) ?? this.find(node)?.parent ?? node : node;
+    }
     if (dir === 'left') return this.find(node)?.parent ?? node;
-    if (dir === 'right') return node.children.length && !node.meta.fold ? node.children[0] : node;
-    const vis = this.visible();
+    if (dir === 'right') return (!node.meta.fold && node.children.find((c) => !isSummary(c))) || node;
+    const vis = this.visible().filter((v) => !isSummary(v.node));
     const i = vis.findIndex((v) => v.node === node);
     if (i < 0) return node;
     const step = dir === 'up' ? -1 : 1;

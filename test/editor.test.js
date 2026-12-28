@@ -180,3 +180,175 @@ test('折りたたまれたノードの子としてドロップすると展開�
   assert.equal(A.meta.fold, undefined);
   assert.equal(A.children.at(-1), B);
 });
+
+/* ---------------- Phase 2: 要約ノード・複数ノード操作 ---------------- */
+import { isSummary } from '../src/markdown.js';
+
+const SRC2 = `# 根
+## T1
+## T2
+## T3
+## T4 <!-- mm:fold -->
+### T4a
+## X
+`;
+const setup2 = () => {
+  const ed = new Editor(parse(SRC2));
+  const root = ed.doc.roots[0];
+  const [T1, T2, T3, T4, X] = root.children;
+  return { ed, root, T1, T2, T3, T4, X };
+};
+
+test('要約: 作成すると最後の対象の直後に入り、範囲がMarkdownに保存・復元される', () => {
+  const { ed, root, T1, T2, T3 } = setup2();
+  const s = ed.createSummary([T1, T2]);
+  assert.equal(isSummary(s), true);
+  assert.equal(root.children.indexOf(s), 2); // T1,T2,要約,T3...
+  ed.setText(s, '前半');
+  const text = serialize(ed.doc);
+  assert.match(text, /## T2\n## 前半 <!-- mm:summary=1\.\.2 -->\n## T3/);
+  const re = parse(text);
+  const rs = re.roots[0].children[2];
+  assert.equal(isSummary(rs), true);
+  assert.deepEqual(rs.targets.map((t) => t.text), ['T1', 'T2']);
+  assert.equal(serialize(re), text); // 再読み込みしても同一
+});
+
+test('要約: 読み込んだ未編集ファイルはそのまま往復し、前に挿入すると範囲が自動で更新される', () => {
+  const src = '# r\n## a\n## b\n## c\n## 要約 <!-- mm:summary=2..3 -->\n';
+  assert.equal(serialize(parse(src)), src);
+  const ed = new Editor(parse(src));
+  const r = ed.doc.roots[0];
+  ed.addSibling(r.children[0], 'new'); // aの後ろに挿入 → b,c は3..4番目になる
+  assert.match(serialize(ed.doc), /## 要約 <!-- mm:summary=3\.\.4 -->/);
+  ed.undo();
+  assert.equal(serialize(ed.doc), src);
+});
+
+test('要約: 親が異なるノードやルートでは作れない。作成のUndoで元に戻る', () => {
+  const { ed, root, T1, T4 } = setup2();
+  assert.equal(ed.createSummary([root]), null);
+  const sub = T4.children[0];
+  assert.equal(ed.createSummary([T1, sub]), null);
+  ed.createSummary([T1]);
+  ed.undo();
+  assert.equal(serialize(ed.doc), SRC2);
+});
+
+test('要約: 対象をすべて削除すると要約も消え、一部なら残って範囲が縮む。Undoで全復元', () => {
+  const { ed, root, T1, T2, T3 } = setup2();
+  const s = ed.createSummary([T1, T2]);
+  ed.setText(s, 'S');
+  const base = serialize(ed.doc);
+  ed.removeMany([T1]);
+  assert.match(serialize(ed.doc), /## S <!-- mm:summary=1 -->/);
+  ed.removeMany([T2]);
+  assert.equal(root.children.includes(s), false);
+  assert.equal(root.children.length, 3); // T3, T4, X
+  while (ed.undo());
+  assert.equal(serialize(ed.doc), SRC2);
+  while (ed.redo());
+  assert.equal(root.children.includes(s), false);
+  ed.undo(); ed.undo();
+  assert.equal(serialize(ed.doc), base);
+});
+
+test('要約ノードを選んだ削除は要約だけが消える', () => {
+  const { ed, root, T1, T2 } = setup2();
+  const s = ed.createSummary([T1, T2]);
+  ed.removeMany([s]);
+  assert.equal(serialize(ed.doc), SRC2);
+});
+
+test('removeMany: 親子を同時に選んでも二重に消さず、ルートは除外、選択先は残った隣', () => {
+  const { ed, root, T1, T2, T3, T4, X } = setup2();
+  const next = ed.removeMany([root, T2, T4, T4.children[0], T3]);
+  assert.equal(next, X);
+  assert.deepEqual(root.children.map((n) => n.text), ['T1', 'X']);
+  assert.equal(ed.removeMany([root]), null);
+  ed.undo();
+  assert.equal(serialize(ed.doc), SRC2);
+});
+
+test('moveMany: 複数ノードを文書順のまま別の親へ。保存・再読み込みで維持、Undoで完全復元', () => {
+  const { ed, root, T1, T3, X } = setup2();
+  const plan = ed.planDropMany([X, T1], root.children[1], 'child'); // 選択順が逆でも文書順 T1,X
+  ed.moveMany([X, T1], plan.parent, plan.index);
+  assert.equal(outline(reload(ed)), '根\n  T2\n    T1\n    X\n  T3\n  T4\n    T4a');
+  ed.undo();
+  assert.equal(serialize(ed.doc), SRC2);
+});
+
+test('moveMany: 同じ親内の並べ替えでindexが正しく補正される', () => {
+  const { ed, root, T1, T2, T3, T4, X } = setup2();
+  ed.moveMany([T1, T2], root, 4); // X の手前(index 4 = Xの位置)へ
+  assert.deepEqual(root.children.map((n) => n.text), ['T3', 'T4', 'T1', 'T2', 'X']);
+  ed.undo();
+  assert.deepEqual(root.children.map((n) => n.text), ['T1', 'T2', 'T3', 'T4', 'X']);
+});
+
+test('moveMany: 位置不変は履歴に積まず、循環・要約への移動は拒否', () => {
+  const { ed, root, T1, T2, T3, T4 } = setup2();
+  ed.moveMany([T2, T3], root, 1);
+  assert.equal(ed.history.canUndo, false);
+  assert.equal(ed.moveMany([T4], T4.children[0]), null);
+  const s = ed.createSummary([T1]);
+  assert.equal(ed.moveMany([T2], s), null);
+  assert.equal(ed.planDropMany([T2], s, 'child'), null);
+  assert.equal(ed.planDropMany([s], T3, 'child'), null);
+});
+
+test('要約の対象が全て別の親へ移動したら要約も消える(Undo可)', () => {
+  const { ed, root, T1, T2, T3 } = setup2();
+  ed.createSummary([T1, T2]);
+  ed.moveMany([T1, T2], T3, 0);
+  assert.equal(root.children.some(isSummary), false);
+  ed.undo();
+  assert.equal(root.children.some(isSummary), true);
+  assert.equal(root.children[0], T1);
+});
+
+test('矢印キー: 上下は要約を飛ばし、要約から左は対象へ', () => {
+  const { ed, root, T1, T2, T3 } = setup2();
+  const s = ed.createSummary([T1, T2]);
+  assert.equal(ed.navigate(T2, 'down'), T3);
+  assert.equal(ed.navigate(T3, 'up'), T2);
+  assert.equal(ed.navigate(s, 'left'), T1);
+  assert.equal(ed.navigate(root, 'right'), T1);
+});
+
+/* ---------------- Phase 3: 展開フラグ・共有履歴 ---------------- */
+import { History, ownersOf } from '../src/history.js';
+
+test('展開フラグ: 保存・再読み込み・Undoができ、未編集の行は変わらない', () => {
+  const src = '# 根\n## [[B]]\n## 他\n';
+  const ed = new Editor(parse(src));
+  const link = ed.doc.roots[0].children[0];
+  ed.toggleExpand(link);
+  assert.equal(serialize(ed.doc), '# 根\n## [[B]] <!-- mm:expand -->\n## 他\n');
+  assert.equal(parse(serialize(ed.doc)).roots[0].children[0].meta.expand, true);
+  ed.undo();
+  assert.equal(serialize(ed.doc), src);
+});
+
+test('複数ファイルのエディタで履歴を共有し、操作した側を特定できる', () => {
+  const h = new History();
+  const a = new Editor(parse('# A\n## a1\n'), h);
+  const b = new Editor(parse('# B\n## b1\n'), h);
+  a.addChild(a.doc.roots[0], 'a2');
+  b.addChild(b.doc.roots[0], 'b2');
+  const c1 = h.undo(); // 最後に操作した b が戻る
+  assert.deepEqual(ownersOf(c1), [b]);
+  assert.equal(b.doc.roots[0].children.length, 1);
+  assert.equal(a.doc.roots[0].children.length, 2);
+  const c2 = h.undo();
+  assert.deepEqual(ownersOf(c2), [a]);
+  h.redo(); h.redo();
+  assert.equal(b.doc.roots[0].children.length, 2);
+  // 複数ファイルにまたがる操作を1回のUndoにまとめた場合、両方が対象になる
+  a.setText(a.doc.roots[0].children[0], 'x');
+  b.setText(b.doc.roots[0].children[0], 'y');
+  h.merge(2);
+  assert.deepEqual(new Set(ownersOf(h.undo())), new Set([a, b]));
+  assert.equal(a.doc.roots[0].children[0].text, 'a1');
+});

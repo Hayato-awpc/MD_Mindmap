@@ -1,4 +1,8 @@
 // Undo/Redo stack. A command is { do(), undo() } and must be safely re-runnable (redo calls do()).
+/** コマンドが変更したエディタ(=ファイル)の一覧。複数ファイルにまたがる操作の保存対象を知るために使う。 */
+export const ownersOf = (cmd) => cmd.owners ?? (cmd.owner ? [cmd.owner] : []);
+
+/** 履歴は複数ファイルのエディタで共有できる(コマンドは対象の文書を自分で保持している)。 */
 export class History {
   #undo = [];
   #redo = [];
@@ -12,14 +16,14 @@ export class History {
     if (!c) return false;
     c.undo();
     this.#redo.push(c);
-    return true;
+    return c;
   }
   redo() {
     const c = this.#redo.pop();
     if (!c) return false;
     c.do();
     this.#undo.push(c);
-    return true;
+    return c;
   }
   /** Merge the last n commands into one undo step (e.g. "add node" + "type its text"). */
   merge(n = 2) {
@@ -28,6 +32,7 @@ export class History {
     this.#undo.push({
       do() { cs.forEach((c) => c.do()); },
       undo() { [...cs].reverse().forEach((c) => c.undo()); },
+      owners: cs.flatMap(ownersOf),
     });
   }
   get canUndo() { return this.#undo.length > 0; }

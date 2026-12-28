@@ -5,8 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>MD Mindmap</title>
 <style>
-:root { --bg:#fafafa; --fg:#222; --node:#fff; --bar:#ececec; --muted:#777; --link:#0b6bcb; color-scheme: light dark; }
-@media (prefers-color-scheme: dark) { :root { --bg:#1e1e1e; --fg:#e6e6e6; --node:#2b2b2b; --bar:#2a2a2a; --muted:#999; --link:#6cb2ff; } }
+:root { --extbg:#eaf3ff; --bg:#fafafa; --fg:#222; --node:#fff; --bar:#ececec; --muted:#777; --link:#0b6bcb; color-scheme: light dark; }
+@media (prefers-color-scheme: dark) { :root { --extbg:#1f2e40; --bg:#1e1e1e; --fg:#e6e6e6; --node:#2b2b2b; --bar:#2a2a2a; --muted:#999; --link:#6cb2ff; } }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font: 14px "Yu Gothic UI", Meiryo, system-ui, sans-serif; }
 body { display: flex; flex-direction: column; }
@@ -25,6 +25,12 @@ body { display: flex; flex-direction: column; }
 .nd text { fill: var(--fg); font-size: 14px; }
 .nd.root rect { fill: var(--c); }
 .nd.root text { fill: #fff; }
+.nd.ext rect { fill: var(--extbg); }
+.nd.link.missing text { fill: #d33; text-decoration: underline dashed; }
+.nd.link .exttag, .exttag { font-size: 11px; fill: var(--muted); text-decoration: none; }
+.nd.link .fold text { fill: var(--fg); text-decoration: none; }
+.xbtn text { font-size: 10px; }
+.nd.root .fold text { fill: var(--fg); }
 .nd.link text { fill: var(--link); text-decoration: underline; }
 .nd.sel rect { stroke-width: 4; filter: drop-shadow(0 0 3px var(--c)); }
 .nd.dim { opacity: .35; }
@@ -32,6 +38,9 @@ body { display: flex; flex-direction: column; }
 .dlabel { fill: #0b6bcb; font-size: 13px; font-weight: bold; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; }
 .fold circle { fill: var(--node); stroke: var(--c); stroke-width: 1.5; }
 .fold text { font-size: 11px; fill: var(--fg); }
+#band { position: absolute; display: none; border: 1px dashed #0b6bcb; background: rgba(11,107,203,.12); pointer-events: none; }
+.nd.summary rect { stroke-dasharray: 6 3; }
+.nd.summary text { font-style: italic; }
 #edit { position: absolute; display: none; border: 2px solid #0b6bcb; border-radius: 6px; padding: 0 10px; background: var(--node); color: var(--fg); font-family: inherit; outline: none; }
 dialog { border: 1px solid var(--muted); border-radius: 8px; background: var(--bg); color: var(--fg); }
 dialog table { border-collapse: collapse; }
@@ -41,14 +50,17 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
 </head>
 <body>
 <div id="bar">
+  <button id="backBtn" title="直前のページへ戻る (Alt+←)" disabled>← 戻る</button>
   <select id="files" title="ファイル"></select>
   <button id="new">新規</button>
+  <button id="sumBtn" title="選択したノードをまとめる要約を作成 (Ctrl+])">要約 (Ctrl+])</button>
   <button id="helpBtn">ショートカット (F1)</button>
   <span id="status" data-s="ok">読み込み中…</span>
 </div>
 <div id="banner"></div>
 <div id="main">
   <svg id="svg"><g id="view"></g></svg>
+  <div id="band"></div>
   <input id="edit" type="text" spellcheck="false" autocomplete="off">
 </div>
 <dialog id="help">
@@ -56,18 +68,25 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
   <table>
     <tr><td>Tab</td><td>子ノードを追加して編集</td></tr>
     <tr><td>Enter</td><td>兄弟ノードを追加して編集(編集中は確定)</td></tr>
-    <tr><td>F2 / Space</td><td>テキスト編集</td></tr>
+    <tr><td>F2 / Space</td><td>テキスト編集(Space は押して離したとき)</td></tr>
     <tr><td>Tab(編集中)</td><td>確定して子ノードを追加</td></tr>
     <tr><td>Esc</td><td>編集キャンセル / 選択解除</td></tr>
     <tr><td>↑ ↓ ← →</td><td>ノード間の移動(←親 →子 ↑↓同階層)</td></tr>
     <tr><td>Delete / Backspace</td><td>ノードと子孫を削除</td></tr>
-    <tr><td>/</td><td>折りたたみ / 展開</td></tr>
+    <tr><td>/</td><td>折りたたみ / 展開(子ノードの表示切替)</td></tr>
+    <tr><td>E / ▸ボタン</td><td>[[リンク]]先のマインドマップを、そのノードの下に展開 / 閉じる</td></tr>
+    <tr><td>Ctrl+クリック / Ctrl+Enter</td><td>[[リンク]]先のページを開く(未作成なら確認して作成)</td></tr>
+    <tr><td>Alt+←</td><td>直前のページへ戻る</td></tr>
     <tr><td>Ctrl+Z / Ctrl+Y</td><td>元に戻す / やり直し</td></tr>
     <tr><td>Ctrl+S</td><td>今すぐ保存</td></tr>
     <tr><td>Ctrl+ホイール</td><td>ズーム(Ctrl+0 で等倍)</td></tr>
-    <tr><td>ホイール / Shift+ホイール</td><td>上下 / 左右にパン(空白ドラッグでも移動)</td></tr>
+    <tr><td>ホイール / Shift+ホイール</td><td>上下 / 左右にパン</td></tr>
     <tr><td>ノードをドラッグ</td><td>移動。対象の上端=前に挿入 / 中央=子にする / 下端=後ろに挿入。Escで取り消し</td></tr>
     <tr><td>ダブルクリック</td><td>テキスト編集</td></tr>
+    <tr><td>空白をドラッグ</td><td>範囲選択(Ctrl/Shift を押しながらで追加)</td></tr>
+    <tr><td>Ctrl/Shift+クリック</td><td>選択の追加・解除(Ctrl+A で全選択)。リンクのノードは Shift+クリック</td></tr>
+    <tr><td>Ctrl+]</td><td>選択ノードの要約を作成(同じ親のノードのみ)</td></tr>
+    <tr><td>Space を押しながらドラッグ / 中ボタン</td><td>パン(移動)</td></tr>
   </table>
   <form method="dialog" style="margin-top:10px"><button>閉じる</button></form>
 </dialog>

@@ -22,6 +22,30 @@ export function formatMeta(meta) {
   return parts.length ? ` <!-- mm:${parts.join(' ')} -->` : '';
 }
 
+/** 要約ノードか(メモリ上で対象ノードへの参照 targets を持つもの)。 */
+export const isSummary = (n) => Array.isArray(n.targets);
+
+/** 親の子リスト内で、要約ノードが覆う範囲を "2" / "1..3"(通常の子の1始まり番号)で返す。対象が無ければ null。 */
+export function summaryRange(list, s) {
+  const plain = list.filter((n) => !isSummary(n));
+  const idx = s.targets.map((t) => plain.indexOf(t)).filter((i) => i >= 0);
+  if (!idx.length) return null;
+  const a = Math.min(...idx) + 1, b = Math.max(...idx) + 1;
+  return a === b ? String(a) : `${a}..${b}`;
+}
+
+/** 見出しの <!-- mm:summary=a..b --> を、対象ノードへの参照(targets)に解決する。解決できないものは通常ノードのまま残す。 */
+export function resolveSummaries(list) {
+  const cand = list.filter((n) => typeof n.meta.summary === 'string' && /^\d+(\.\.\d+)?$/.test(n.meta.summary));
+  const plain = list.filter((n) => !cand.includes(n));
+  for (const s of cand) {
+    const [a, b = a] = s.meta.summary.split('..').map(Number);
+    if (a < 1 || b < a) continue;
+    const targets = plain.slice(a - 1, b);
+    if (targets.length) s.targets = targets;
+  }
+}
+
 /** Extract [[target|alias#heading]] links from text. */
 export function parseLinks(text) {
   const out = [];
@@ -69,6 +93,8 @@ export function parse(src) {
     stack.push(node);
     current = node;
   }
+  const link = (list) => { resolveSummaries(list); list.forEach((n) => link(n.children)); };
+  roots.forEach((r) => link(r.children));
   return { eol, finalNewline, frontmatter, preamble, roots };
 }
 
@@ -83,7 +109,17 @@ export function serialize(doc) {
   out.push(...doc.preamble);
   const walk = (nodes, depth) => {
     for (const n of nodes) {
-      out.push(headingLine(n, depth), ...n.note);
+      let line;
+      if (isSummary(n)) {
+        // 範囲は対象ノードの現在位置から毎回計算する(前後に挿入・削除があっても整合する)
+        const range = summaryRange(nodes, n);
+        if (n.raw === null || n.dirty || range !== n.meta.summary) {
+          const meta = { ...n.meta };
+          if (range) meta.summary = range; else delete meta.summary;
+          line = `${'#'.repeat(Math.min(depth + 1, 6))} ${n.text}${formatMeta(meta)}`;
+        } else line = n.raw;
+      } else line = headingLine(n, depth);
+      out.push(line, ...n.note);
       walk(n.children, depth + 1);
     }
   };
