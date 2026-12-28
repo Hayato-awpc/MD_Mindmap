@@ -27,6 +27,9 @@ body { display: flex; flex-direction: column; }
 .nd.root text { fill: #fff; }
 .nd.link text { fill: var(--link); text-decoration: underline; }
 .nd.sel rect { stroke-width: 4; filter: drop-shadow(0 0 3px var(--c)); }
+.nd.dim { opacity: .35; }
+.nd.ghost { cursor: grabbing; }
+.dlabel { fill: #0b6bcb; font-size: 13px; font-weight: bold; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; }
 .fold circle { fill: var(--node); stroke: var(--c); stroke-width: 1.5; }
 .fold text { font-size: 11px; fill: var(--fg); }
 #edit { position: absolute; display: none; border: 2px solid #0b6bcb; border-radius: 6px; padding: 0 10px; background: var(--node); color: var(--fg); font-family: inherit; outline: none; }
@@ -62,7 +65,8 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
     <tr><td>Ctrl+Z / Ctrl+Y</td><td>元に戻す / やり直し</td></tr>
     <tr><td>Ctrl+S</td><td>今すぐ保存</td></tr>
     <tr><td>Ctrl+ホイール</td><td>ズーム(Ctrl+0 で等倍)</td></tr>
-    <tr><td>ホイール / 空白ドラッグ</td><td>パン(移動)</td></tr>
+    <tr><td>ホイール / Shift+ホイール</td><td>上下 / 左右にパン(空白ドラッグでも移動)</td></tr>
+    <tr><td>ノードをドラッグ</td><td>移動。対象の上端=前に挿入 / 中央=子にする / 下端=後ろに挿入。Escで取り消し</td></tr>
     <tr><td>ダブルクリック</td><td>テキスト編集</td></tr>
   </table>
   <form method="dialog" style="margin-top:10px"><button>閉じる</button></form>

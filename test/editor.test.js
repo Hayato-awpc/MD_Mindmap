@@ -132,3 +132,51 @@ test('矢印キー移動', () => {
   assert.equal(ed.navigate(B, 'down'), C);
   assert.equal(ed.navigate(C, 'right'), C1);
 });
+
+test('ドロップ判定: 上25%=前、下25%=後ろ、中央=子', () => {
+  const { ed } = setup();
+  assert.equal(ed.dropZone(0), 'before');
+  assert.equal(ed.dropZone(0.24), 'before');
+  assert.equal(ed.dropZone(0.5), 'child');
+  assert.equal(ed.dropZone(0.76), 'after');
+  assert.equal(ed.dropZone(1), 'after');
+});
+
+test('planDrop: 子/前/後ろの挿入位置、ルートへは常に子、自分と子孫・ルートの移動は不可', () => {
+  const { ed, root, A, B, C, A1 } = setup();
+  assert.deepEqual(ed.planDrop(C, B, 'child'), { parent: B, index: 0, zone: 'child' });
+  assert.deepEqual(ed.planDrop(C, A, 'before'), { parent: root, index: 0, zone: 'before' });
+  assert.deepEqual(ed.planDrop(C, A, 'after'), { parent: root, index: 1, zone: 'after' });
+  assert.deepEqual(ed.planDrop(A1, root, 'before'), { parent: root, index: 3, zone: 'child' });
+  assert.equal(ed.planDrop(A, A1, 'child'), null);
+  assert.equal(ed.planDrop(A, A, 'after'), null);
+  assert.equal(ed.planDrop(root, B, 'child'), null);
+});
+
+test('ドロップで移動し、保存・再読み込み後も階層が維持される(兄弟として前に挿入)', () => {
+  const { ed, A, B, C, A2 } = setup();
+  const plan = ed.planDrop(A2, C, 'before');
+  ed.move(A2, plan.parent, plan.index);
+  assert.equal(outline(reload(ed)), '根\n  A\n    A1\n  B\n  A2\n  C\n    C1');
+  ed.undo();
+  assert.equal(serialize(ed.doc), SRC);
+});
+
+test('位置が変わらない移動は何も起こさず、Undo履歴にも積まれない', () => {
+  const { ed, root, A, B } = setup();
+  const plan = ed.planDrop(A, B, 'before'); // Aは既にBの前
+  ed.move(A, plan.parent, plan.index);
+  assert.equal(ed.history.canUndo, false);
+  const plan2 = ed.planDrop(A, A, 'after');
+  assert.equal(plan2, null);
+  assert.equal(serialize(ed.doc), SRC);
+});
+
+test('折りたたまれたノードの子としてドロップすると展開される', () => {
+  const { ed, A, B } = setup();
+  ed.toggleFold(A);
+  const plan = ed.planDrop(B, A, 'child');
+  ed.move(B, plan.parent, plan.index);
+  assert.equal(A.meta.fold, undefined);
+  assert.equal(A.children.at(-1), B);
+});

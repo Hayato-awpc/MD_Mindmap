@@ -87,6 +87,7 @@ export class Editor {
     if (nodes.includes(newParent)) return null; // would create a cycle
     if (from.list === newParent.children && from.index < index) index--;
     index = Math.max(0, Math.min(index, newParent.children.length - (from.list === newParent.children ? 1 : 0)));
+    if (from.list === newParent.children && index === from.index) return node; // 位置が変わらない移動は履歴に積まない
     const to = newParent.children;
     const prevDirty = nodes.map((n) => n.dirty);
     const wasFold = newParent.meta.fold;
@@ -106,6 +107,24 @@ export class Editor {
       },
     });
     return node;
+  }
+
+  /**
+   * ドロップ位置の判定ルール(対象ノードの高さを上から見た相対位置 relY: 0〜1)
+   *   上 25% → 対象の前に兄弟として挿入 / 下 25% → 対象の後ろに兄弟として挿入 / 中央 50% → 対象の子(末尾)にする
+   * ルートは兄弟を持てないため、どこに落としても「子にする」になる。
+   */
+  dropZone(relY) { return relY < 0.25 ? 'before' : relY > 0.75 ? 'after' : 'child'; }
+
+  /** @returns {{parent:object, index:number, zone:'before'|'after'|'child'}|null} 移動できない場合は null */
+  planDrop(node, target, zone) {
+    const from = this.find(node);
+    if (!from || !from.parent) return null; // ルートは移動不可
+    if (subtree(node).includes(target)) return null; // 自分自身・子孫の上は不可(循環)
+    const t = this.find(target);
+    if (!t) return null;
+    if (zone === 'child' || !t.parent) return { parent: target, index: target.children.length, zone: 'child' };
+    return { parent: t.parent, index: zone === 'before' ? t.index : t.index + 1, zone };
   }
 
   setText(node, text) {

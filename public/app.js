@@ -63,7 +63,7 @@ function render() {
       const x1 = pb.x + pb.w, x2 = b.x, mx = (x1 + x2) / 2;
       edges += `<path d="M${x1} ${pb.y}C${mx} ${pb.y} ${mx} ${b.y} ${x2} ${b.y}" stroke="${color}"/>`;
     }
-    const cls = ['nd', depth === 0 && 'root', n === S.sel && 'sel', /\[\[.+?\]\]/.test(n.text) && 'link'].filter(Boolean).join(' ');
+    const cls = ['nd', depth === 0 && 'root', n === S.sel && 'sel', S.drag?.nodes.has(n) && 'dim', /\[\[.+?\]\]/.test(n.text) && 'link'].filter(Boolean).join(' ');
     const text = b.lines.map((l, li) => `<text x="${PADX}" y="${PADY + LH * li + 15}">${esc(l)}</text>`).join('');
     let fold = '';
     if (n.children.length && (n.meta.fold || n === S.sel)) {
@@ -182,7 +182,7 @@ setInterval(async () => {
     const r = await fetch(`/api/stat?path=${enc(S.path)}`);
     if (!r.ok) return;
     const { mtime } = await r.json();
-    if (mtime === S.mtime || S.conflict) return;
+    if (mtime === S.mtime || S.conflict || drag) return; // ドラッグ中は次回の確認まで反映を保留
     if (!S.unsaved && !S.editing) { await load(S.path, true); S.note = '外部の変更を反映しました'; setStatus(); }
     else { S.conflict = true; showConflict(); setStatus(); }
   } catch { /* サーバ停止中など。次回再試行 */ }
@@ -279,6 +279,7 @@ document.addEventListener('keydown', (e) => {
   if (e.isComposing || e.keyCode === 229) return;
   const tag = e.target.tagName;
   if (S.editing || tag === 'SELECT' || help.open || !S.ed) return;
+  if (drag) { if (e.key === 'Escape') { e.preventDefault(); cancelDrag(); } return; }
   const ed = S.ed, n = S.sel, mod = e.ctrlKey || e.metaKey;
   const stop = () => e.preventDefault();
   if (mod) {
@@ -307,8 +308,73 @@ document.addEventListener('keydown', (e) => {
 });
 
 /* ---------- マウス ---------- */
-let pan = null;
+let pan = null;      // 空白ドラッグによるパン
+let press = null;    // ノード上で押下中(5px動いたらドラッグ開始)
+let drag = null;     // ドラッグ中のノード移動
+let ov = null;       // ドラッグ中の表示用オーバーレイ
 let lastClick = { n: null, t: 0 };
+const NS = 'http://www.w3.org/2000/svg';
+const subtreeSet = (n, o = new Set()) => { o.add(n); n.children.forEach((c) => subtreeSet(c, o)); return o; };
+const toView = (e) => {
+  const r = svg.getBoundingClientRect();
+  return { x: (e.clientX - r.left - S.view.x) / S.view.k, y: (e.clientY - r.top - S.view.y) / S.view.k };
+};
+const ZONE_LABEL = { child: '子ノードにする', before: '前に挿入', after: '後ろに挿入' };
+
+function startDrag() {
+  drag = { n: press.n, off: press.off, plan: null, target: null };
+  S.drag = { nodes: subtreeSet(press.n) }; // 移動元(子孫ごと)を薄く表示
+  render();
+  ov = document.createElementNS(NS, 'g');
+  ov.setAttribute('pointer-events', 'none');
+  gView.appendChild(ov);
+  svg.classList.add('dragging');
+}
+function updateDrag(e) {
+  const p = toView(e), b0 = boxes.get(drag.n);
+  let target = null;
+  for (const n of ids) {
+    const b = boxes.get(n);
+    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y - b.h / 2 && p.y <= b.y + b.h / 2) { target = n; break; }
+  }
+  let plan = null;
+  if (target) {
+    const b = boxes.get(target);
+    plan = S.ed.planDrop(drag.n, target, S.ed.dropZone((p.y - (b.y - b.h / 2)) / b.h));
+  }
+  drag.target = target; drag.plan = plan;
+  let h = '';
+  if (target && plan) {
+    const b = boxes.get(target);
+    if (plan.zone === 'child') h += `<rect x="${b.x - 4}" y="${b.y - b.h / 2 - 4}" width="${b.w + 8}" height="${b.h + 8}" rx="11" fill="none" stroke="#0b6bcb" stroke-width="3" stroke-dasharray="6 4"/>`;
+    else { const ly = plan.zone === 'before' ? b.y - b.h / 2 - GY / 2 : b.y + b.h / 2 + GY / 2; h += `<line x1="${b.x}" x2="${b.x + b.w}" y1="${ly}" y2="${ly}" stroke="#0b6bcb" stroke-width="4" stroke-linecap="round"/>`; }
+  }
+  const lines = b0.lines.map((l, li) => `<text x="${PADX}" y="${PADY + LH * li + 15}">${esc(l)}</text>`).join('');
+  h += `<g class="nd ghost" style="--c:#0b6bcb" opacity=".85" transform="translate(${p.x - drag.off.x} ${p.y - drag.off.y})"><rect width="${b0.w}" height="${b0.h}" rx="8"/>${lines}</g>`;
+  const label = target ? (plan ? ZONE_LABEL[plan.zone] : '移動できません') : '';
+  if (label) h += `<text class="dlabel" x="${p.x + 14}" y="${p.y + 28}">${esc(label)}</text>`;
+  ov.innerHTML = h;
+  svg.style.cursor = target && !plan ? 'not-allowed' : '';
+}
+function endDragState() {
+  drag = null; press = null; ov = null; S.drag = null;
+  svg.classList.remove('dragging');
+  svg.style.cursor = '';
+}
+function cancelDrag() { endDragState(); render(); }
+function finishDrag() {
+  const { n, plan } = drag;
+  endDragState();
+  if (plan) { // 空白や不可の場所へのドロップは何も変更しない
+    S.ed.move(n, plan.parent, plan.index);
+    S.sel = n;
+    touch();
+  }
+  render();
+  if (plan) ensureVisible(n);
+}
+
+svg.addEventListener('mousedown', (e) => e.preventDefault()); // 既定のフォーカス移動を止める(編集欄がすぐ閉じる問題の原因)
 svg.addEventListener('pointerdown', (e) => {
   if (S.editing) endEdit(true);
   const g = e.target.closest('.nd');
@@ -316,9 +382,14 @@ svg.addEventListener('pointerdown', (e) => {
     const n = ids[Number(g.dataset.i)];
     if (e.target.closest('[data-fold]')) { S.sel = n; act(() => S.ed.toggleFold(n)); return; }
     const now = Date.now(); // 描画で要素が作り直されるため、dblclickイベントに頼らず自前で判定
-    if (lastClick.n === n && now - lastClick.t < 350) { lastClick = { n: null, t: 0 }; startEdit(n); return; }
+    if (lastClick.n === n && now - lastClick.t < 500) { lastClick = { n: null, t: 0 }; startEdit(n); return; }
     lastClick = { n, t: now };
-    select(n);
+    S.sel = n; render(); // マウス選択では自動スクロールしない(押した位置の下で画面が動くのを防ぐ)
+    if (S.ed.find(n)?.parent) { // ルートはドラッグ移動できない
+      const p = toView(e), b = boxes.get(n);
+      press = { n, x: e.clientX, y: e.clientY, off: { x: p.x - b.x, y: p.y - (b.y - b.h / 2) } };
+      svg.setPointerCapture(e.pointerId);
+    }
     return;
   }
   pan = { x: e.clientX, y: e.clientY, vx: S.view.x, vy: S.view.y, moved: false };
@@ -326,6 +397,8 @@ svg.addEventListener('pointerdown', (e) => {
   svg.classList.add('panning');
 });
 svg.addEventListener('pointermove', (e) => {
+  if (press && !drag && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 5) startDrag();
+  if (drag) { updateDrag(e); return; }
   if (!pan) return;
   if (Math.abs(e.clientX - pan.x) + Math.abs(e.clientY - pan.y) > 3) pan.moved = true;
   S.view.x = pan.vx + e.clientX - pan.x;
@@ -333,10 +406,13 @@ svg.addEventListener('pointermove', (e) => {
   applyView();
 });
 svg.addEventListener('pointerup', () => {
+  if (drag) { finishDrag(); return; }
+  press = null;
   if (pan && !pan.moved && S.sel) { S.sel = null; render(); } // 空白クリックで選択解除
   pan = null;
   svg.classList.remove('panning');
 });
+svg.addEventListener('pointercancel', () => { if (drag) cancelDrag(); press = null; pan = null; svg.classList.remove('panning'); });
 svg.addEventListener('wheel', (e) => {
   e.preventDefault();
   const v = S.view;
@@ -346,7 +422,8 @@ svg.addEventListener('wheel', (e) => {
     v.x = mx - (mx - v.x) * (k / v.k);
     v.y = my - (my - v.y) * (k / v.k);
     v.k = k;
-  } else { v.x -= e.deltaX; v.y -= e.deltaY; }
+  } else if (e.shiftKey) { v.x -= e.deltaX || e.deltaY; } // Shift+ホイール=横スクロール(ブラウザにより deltaX に変換されて届く)
+  else { v.x -= e.deltaX; v.y -= e.deltaY; }
   applyView();
 }, { passive: false });
 
