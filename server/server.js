@@ -31,9 +31,12 @@ async function listMd(dir, base = '') {
     if (e.name.startsWith('.')) continue;
     const rel = base ? `${base}/${e.name}` : e.name;
     if (e.isDirectory()) out.push(...(await listMd(path.join(dir, e.name), rel)));
-    else if (e.name.toLowerCase().endsWith('.md')) out.push(rel);
+    else if (e.name.toLowerCase().endsWith('.md')) {
+      const st = await fs.stat(path.join(dir, e.name));
+      out.push({ path: rel, birth: st.birthtimeMs || st.ctimeMs, mtime: st.mtimeMs }); // birth=作成日時(リンク補完の並び順に使う)
+    }
   }
-  return out.sort((a, b) => a.localeCompare(b, 'ja'));
+  return out.sort((a, b) => a.path.localeCompare(b.path, 'ja'));
 }
 
 async function api(req, res, url) {

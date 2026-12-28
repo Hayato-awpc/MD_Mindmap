@@ -77,16 +77,19 @@ export class Editor {
     return m;
   }
 
-  /** 選択ノード群から、ルートと「選択済みノードの子孫」を除いた最上位ノードを文書順で返す。 */
-  topLevel(nodes) {
+  /**
+   * 選択ノード群から、ルートと「選択済みノードの子孫」を除いた最上位ノードを文書順で返す。
+   * withFloating=true のときは、フローティングトピック(2つ目以降のH1)も対象に含める(削除用)。
+   */
+  topLevel(nodes, withFloating = false) {
     const set = new Set(nodes);
     const order = this.#order();
+    const ok = (n) => { const f = this.find(n); return !!f && (!!f.parent || (withFloating && f.index > 0)); };
     return [...set]
       .filter((n) => {
-        const f = this.find(n);
-        if (!f || !f.parent) return false;
+        if (!ok(n)) return false;
         // ルート(操作対象外)が選択に含まれていても、その子孫を除外しない
-        for (let p = f.parent; p; p = this.find(p)?.parent) if (set.has(p) && this.find(p)?.parent) return false;
+        for (let p = this.find(n).parent; p; p = this.find(p)?.parent) if (set.has(p) && ok(p)) return false;
         return true;
       })
       .sort((a, b) => order.get(a) - order.get(b));
@@ -99,7 +102,7 @@ export class Editor {
 
   /** Delete: 選択ノードを子孫ごと削除(ルートは不可)。対象を失った要約ノードも同時に消す。選択すべきノードを返す。 */
   removeMany(nodes) {
-    const tops = this.topLevel(nodes);
+    const tops = this.topLevel(nodes, true);
     if (!tops.length) return null;
     const gone = new Set(tops);
     const order = this.#order();
@@ -179,6 +182,81 @@ export class Editor {
       },
     });
     return tops;
+  }
+
+  /**
+   * ファイルをまたぐ移動。this=移動元のエディタ、dst=移動先のエディタ。移動元・移動先の両ファイルを
+   * 1つのUndoステップで変更する(Undoで両方が元に戻る)。移動したノードの所属は adopt() で更新される。
+   */
+  moveManyTo(nodes, dst, newParent, index = newParent.children.length) {
+    if (dst === this) return this.moveMany(nodes, newParent, index);
+    const tops = this.topLevel(nodes).filter((n) => !isSummary(n));
+    if (!tops.length || isSummary(newParent) || !dst.find(newParent)) return null;
+    const to = newParent.children;
+    index = Math.max(0, Math.min(index, to.length));
+    const all = tops.flatMap((n) => subtree(n));
+    const order = this.#order();
+    const ents = tops.map((n) => { const f = this.find(n); return { node: n, list: f.list, index: f.index }; });
+    const gone = new Set(tops);
+    const orphanEnts = [];
+    for (const l of new Set(ents.map((e) => e.list))) {
+      for (const o of this.#orphans(l, gone)) orphanEnts.push({ node: o, list: l, index: l.indexOf(o) }); // 対象を失う要約も元ファイルから消す
+    }
+    const removal = [...ents, ...orphanEnts].sort((a, b) => order.get(a.node) - order.get(b.node));
+    const prevDirty = all.map((n) => n.dirty);
+    const wasFold = newParent.meta.fold;
+    const pDirty = newParent.dirty;
+    const src = this;
+    this.#run({
+      owners: [src, dst],
+      do: () => {
+        [...removal].reverse().forEach((e) => e.list.splice(e.list.indexOf(e.node), 1));
+        if (wasFold) { delete newParent.meta.fold; newParent.dirty = true; }
+        to.splice(index, 0, ...tops);
+        all.forEach((n) => { n.dirty = true; }); // 階層(#の数)が変わるので見出し行を作り直す
+        dst.adopt(all);
+      },
+      undo: () => {
+        tops.forEach((n) => to.splice(to.indexOf(n), 1));
+        removal.forEach((e) => e.list.splice(e.index, 0, e.node));
+        all.forEach((n, i) => { n.dirty = prevDirty[i]; });
+        if (wasFold) { newParent.meta.fold = wasFold; newParent.dirty = pDirty; }
+        src.adopt(all);
+      },
+    });
+    return tops;
+  }
+
+  /** 移動先側だけの判定(移動元が別ファイルのとき用)。ルールは planDrop と同じ。 */
+  planTarget(target, zone) {
+    const t = this.find(target);
+    if (!t || isSummary(target)) return null;
+    if (zone === 'child' || !t.parent) return { parent: target, index: target.children.length, zone: 'child' };
+    return { parent: t.parent, index: zone === 'before' ? t.index : t.index + 1, zone };
+  }
+
+  /** ノードの所属ファイルが変わったときに呼ばれる(所属の管理は呼び出し側)。 */
+  adopt(nodes) { this.onAdopt?.(nodes, this); }
+
+  /** フローティングトピック: ルートとは別の # (H1) 見出し。位置は <!-- mm:pos=x,y --> で保存する。 */
+  addFloating(text = '', pos = { x: 0, y: 0 }) {
+    const n = makeNode(text);
+    n.meta.pos = `${Math.round(pos.x)},${Math.round(pos.y)}`;
+    const list = this.doc.roots;
+    this.#run({ do: () => list.push(n), undo: () => list.splice(list.indexOf(n), 1) });
+    return n;
+  }
+
+  setPos(node, pos) {
+    const was = node.meta.pos;
+    const wasDirty = node.dirty;
+    const val = `${Math.round(pos.x)},${Math.round(pos.y)}`;
+    if (was === val) return node;
+    this.#run({
+      do: () => { node.meta.pos = val; node.dirty = true; },
+      undo: () => { if (was === undefined) delete node.meta.pos; else node.meta.pos = was; node.dirty = wasDirty; },
+    });
+    return node;
   }
 
   /** 複数ノード版のドロップ判定。planDrop と同じ規則。 */

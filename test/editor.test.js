@@ -352,3 +352,104 @@ test('複数ファイルのエディタで履歴を共有し、操作した側�
   assert.deepEqual(new Set(ownersOf(h.undo())), new Set([a, b]));
   assert.equal(a.doc.roots[0].children[0].text, 'a1');
 });
+
+/* ---------------- Phase 4: フローティングトピック ---------------- */
+test('フローティングトピック: H1として末尾に追加され、位置が保存・復元される', () => {
+  const ed = new Editor(parse('# 根\n## a\n'));
+  const f = ed.addFloating('浮き', { x: 120.4, y: 80.6 });
+  assert.equal(serialize(ed.doc), '# 根\n## a\n# 浮き <!-- mm:pos=120,81 -->\n');
+  const re = parse(serialize(ed.doc));
+  assert.equal(re.roots.length, 2);
+  assert.equal(re.roots[1].meta.pos, '120,81');
+  assert.equal(serialize(re), serialize(ed.doc));
+  ed.setPos(f, { x: 5, y: 6 });
+  assert.match(serialize(ed.doc), /# 浮き <!-- mm:pos=5,6 -->/);
+  ed.undo(); ed.undo();
+  assert.equal(serialize(ed.doc), '# 根\n## a\n');
+});
+
+test('フローティングトピック: 削除できる(子ごと・Undo可)。主ルートは削除できない', () => {
+  const ed = new Editor(parse('# 根\n## a\n# 浮き <!-- mm:pos=1,2 -->\n## 浮き子\n'));
+  const [root, fl] = ed.doc.roots;
+  assert.equal(ed.removeMany([root]), null);
+  assert.equal(ed.removeMany([fl, fl.children[0]]) !== null, true);
+  assert.equal(serialize(ed.doc), '# 根\n## a\n');
+  ed.undo();
+  assert.equal(serialize(ed.doc), '# 根\n## a\n# 浮き <!-- mm:pos=1,2 -->\n## 浮き子\n');
+});
+
+test('フローティングトピックは階層移動・要約の対象にならない', () => {
+  const ed = new Editor(parse('# 根\n## a\n# 浮き\n'));
+  const [root, fl] = ed.doc.roots;
+  assert.equal(ed.moveMany([fl], root.children[0]), null);
+  assert.equal(ed.createSummary([fl]), null);
+  assert.equal(ed.addSibling(fl), null);
+});
+
+/* ---------------- Phase 4: ファイルをまたぐ移動 ---------------- */
+const pair = () => {
+  const h = new History();
+  const a = new Editor(parse('---\ntype: mindmap\n---\n# A\n## a1\n### a1x\n## a2\n## a3\n'), h);
+  const b = new Editor(parse('---\ntype: mindmap\n---\n# B\n## b1\n## b2 <!-- mm:fold -->\n### b2x\n'), h);
+  const owner = new Map();
+  [a, b].forEach((ed) => {
+    const reg = (ns) => ns.forEach((n) => { owner.set(n, ed); reg(n.children); });
+    reg(ed.doc.roots);
+    ed.onAdopt = (nodes, to) => nodes.forEach((n) => owner.set(n, to));
+  });
+  return { h, a, b, owner, A: a.doc.roots[0], B: b.doc.roots[0] };
+};
+
+test('ファイル間移動: 子孫ごと移り、階層(#の数)が移動先に合わせて書き直され、所属が更新される', () => {
+  const { a, b, owner, A, B } = pair();
+  const [a1, a2] = A.children;
+  const b1 = B.children[0];
+  a.moveManyTo([a1], b, b1, 0);
+  assert.equal(serialize(a.doc).split('---\n')[2], '# A\n## a2\n## a3\n');
+  assert.equal(serialize(b.doc).split('---\n')[2], '# B\n## b1\n### a1\n#### a1x\n## b2 <!-- mm:fold -->\n### b2x\n');
+  assert.equal(owner.get(a1), b);
+  assert.equal(owner.get(a1.children[0]), b); // 子孫も
+  assert.equal(owner.get(a2), a);
+});
+
+test('ファイル間移動: 1回のUndoで両ファイルが元に戻り、所属も戻る。Redoで再実行', () => {
+  const { h, a, b, owner, A, B } = pair();
+  const before = [serialize(a.doc), serialize(b.doc)];
+  const a1 = A.children[0];
+  a.moveManyTo([a1, A.children[2]], b, B, 1); // a1, a3 を b1 の後ろへ
+  const after = [serialize(a.doc), serialize(b.doc)];
+  assert.notDeepEqual(after, before);
+  assert.deepEqual(B.children.map((n) => n.text), ['b1', 'a1', 'a3', 'b2']);
+  const cmd = h.undo();
+  assert.deepEqual(new Set(ownersOf(cmd)), new Set([a, b]));
+  assert.deepEqual([serialize(a.doc), serialize(b.doc)], before);
+  assert.equal(owner.get(a1), a);
+  h.redo();
+  assert.deepEqual([serialize(a.doc), serialize(b.doc)], after);
+  assert.equal(owner.get(a1), b);
+});
+
+test('ファイル間移動: 折りたたまれた移動先は展開され、対象を失った要約は元ファイルから消える(Undo可)', () => {
+  const { h, a, b, A, B } = pair();
+  const [a1, a2] = A.children;
+  const s = a.createSummary([a2]);
+  a.setText(s, '要約');
+  const base = [serialize(a.doc), serialize(b.doc)];
+  const b2 = B.children[1];
+  a.moveManyTo([a2], b, b2, 0);
+  assert.equal(b2.meta.fold, undefined);
+  assert.equal(A.children.some(isSummary), false);
+  h.undo();
+  assert.deepEqual([serialize(a.doc), serialize(b.doc)], base);
+});
+
+test('ファイル間移動: 要約ノードへの移動・存在しない移動先・ルートの移動は拒否', () => {
+  const { a, b, A, B } = pair();
+  const bs = b.createSummary([B.children[0]]);
+  assert.equal(a.moveManyTo([A.children[0]], b, bs), null);
+  assert.equal(a.moveManyTo([A.children[0]], b, A), null); // 移動先ファイルに存在しないノード
+  assert.equal(a.moveManyTo([A], b, B), null);
+  assert.equal(a.history.canUndo, true); // createSummary 分のみ
+  assert.equal(a.planTarget(A.children[0], 'before').index, 0);
+  assert.equal(b.planTarget(bs, 'child'), null);
+});

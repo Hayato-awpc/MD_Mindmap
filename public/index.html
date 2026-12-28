@@ -25,6 +25,12 @@ body { display: flex; flex-direction: column; }
 .nd text { fill: var(--fg); font-size: 14px; }
 .nd.root rect { fill: var(--c); }
 .nd.root text { fill: #fff; }
+.nd.floating rect { fill: var(--node); stroke: #555; stroke-width: 2.5; stroke-dasharray: 2 3; }
+.nd.floating text { fill: var(--fg); }
+#ac { position: absolute; display: none; z-index: 5; min-width: 300px; max-height: 270px; overflow: auto; background: var(--node); color: var(--fg); border: 1px solid var(--muted); border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.3); }
+.ac-item { display: flex; justify-content: space-between; gap: 18px; padding: 4px 10px; cursor: pointer; white-space: nowrap; }
+.ac-item.sel { background: #0b6bcb; color: #fff; }
+.ac-item small { opacity: .7; }
 .nd.ext rect { fill: var(--extbg); }
 .nd.link.missing text { fill: #d33; text-decoration: underline dashed; }
 .nd.link .exttag, .exttag { font-size: 11px; fill: var(--muted); text-decoration: none; }
@@ -61,6 +67,7 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
 <div id="main">
   <svg id="svg"><g id="view"></g></svg>
   <div id="band"></div>
+  <div id="ac"></div>
   <input id="edit" type="text" spellcheck="false" autocomplete="off">
 </div>
 <dialog id="help">
@@ -81,8 +88,10 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
     <tr><td>Ctrl+S</td><td>今すぐ保存</td></tr>
     <tr><td>Ctrl+ホイール</td><td>ズーム(Ctrl+0 で等倍)</td></tr>
     <tr><td>ホイール / Shift+ホイール</td><td>上下 / 左右にパン</td></tr>
-    <tr><td>ノードをドラッグ</td><td>移動。対象の上端=前に挿入 / 中央=子にする / 下端=後ろに挿入。Escで取り消し</td></tr>
+    <tr><td>ノードをドラッグ</td><td>移動。対象の上端=前に挿入 / 中央=子にする / 下端=後ろに挿入。別ファイルのノード(展開中のリンク先など)へも移動できる。Escで取り消し</td></tr>
     <tr><td>ダブルクリック</td><td>テキスト編集</td></tr>
+    <tr><td>空白をダブルクリック</td><td>フローティングトピック(枠外の # 見出し)を追加。ドラッグで位置を移動</td></tr>
+    <tr><td>[[ を入力 / Ctrl+K(編集中)</td><td>]] を補い、作成日時の新しいファイル順に候補を表示(↑↓ Enter/Tab で選択、Esc で閉じる)</td></tr>
     <tr><td>空白をドラッグ</td><td>範囲選択(Ctrl/Shift を押しながらで追加)</td></tr>
     <tr><td>Ctrl/Shift+クリック</td><td>選択の追加・解除(Ctrl+A で全選択)。リンクのノードは Shift+クリック</td></tr>
     <tr><td>Ctrl+]</td><td>選択ノードの要約を作成(同じ親のノードのみ)</td></tr>
