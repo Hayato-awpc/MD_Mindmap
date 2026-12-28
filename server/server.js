@@ -1,13 +1,19 @@
 // ローカル専用サーバ(外部パッケージなし)。vaultフォルダ内の .md を読み書きする。
 import http from 'node:http';
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { rewriteLinks } from '../src/links.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VAULT = path.resolve(process.argv[2] || path.join(ROOT, 'vault'));
 const PORT = Number(process.env.PORT) || 5173;
+const IMG_EXT = /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i;
+const IMG_MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp', avif: 'image/avif' };
+const MAX_UPLOAD = 50 * 1024 * 1024;
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
 
 const send = (res, code, body, type = 'application/json; charset=utf-8') => {
@@ -93,7 +99,103 @@ async function renamePath(res, url) {
   return send(res, 200, { mapping, updated: rewrites.map((w) => w.path) });
 }
 
+const readBuf = (req, limit) => new Promise((ok, ng) => {
+  const cs = []; let n = 0;
+  req.on('data', (c) => { n += c.length; if (n > limit) { ng(new Error('too large')); req.destroy(); } else cs.push(c); });
+  req.on('end', () => ok(Buffer.concat(cs)));
+  req.on('error', ng);
+});
+/** 添付ファイルの保存先フォルダ(ボールト直下の .mindmap.json の "attachments"。既定は attachments)。 */
+async function attachDir() {
+  try {
+    const c = JSON.parse(await fs.readFile(path.join(VAULT, '.mindmap.json'), 'utf8'));
+    const d = normRel(c.attachments);
+    if (d && inVault(d)) return d;
+  } catch { /* 設定なし */ }
+  return 'attachments';
+}
+const isFile = async (p) => { try { return (await fs.stat(p)).isFile(); } catch { return false; } };
+async function findImageByName(dir, name, depth = 0) { // 名前だけで指定された画像を、ボールト内から探す(Obsidianの「最短パス」形式)
+  if (depth > 8) return null;
+  for (const e of await fs.readdir(dir, { withFileTypes: true })) {
+    if (e.name.startsWith('.')) continue;
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) { const r = await findImageByName(p, name, depth + 1); if (r) return r; }
+    else if (e.name.toLowerCase() === name.toLowerCase()) return p;
+  }
+  return null;
+}
+
+/** 画像を添付フォルダへ保存する。同名があれば -1, -2 … を付けて上書きしない。 */
+async function uploadImage(req, res, url) {
+  const raw = (url.searchParams.get('name') || '').split(/[\\/]/).pop().replace(/[:*?"<>|\u0000-\u001f]/g, '_').trim();
+  if (!raw || !IMG_EXT.test(raw)) return send(res, 400, { error: 'only image files' });
+  let body;
+  try { body = await readBuf(req, MAX_UPLOAD); } catch { return send(res, 413, { error: 'too large' }); }
+  if (!body.length) return send(res, 400, { error: 'empty' });
+  const dir = await attachDir();
+  await fs.mkdir(path.resolve(VAULT, dir), { recursive: true });
+  const ext = path.extname(raw), stem = raw.slice(0, raw.length - ext.length);
+  let name = raw, n = 1;
+  while (await exists(path.resolve(VAULT, dir, name))) name = `${stem}-${n++}${ext}`;
+  await fs.writeFile(path.resolve(VAULT, dir, name), body);
+  return send(res, 200, { path: `${dir}/${name}` });
+}
+
+/** ![[画像]] の参照を、ボールト相対 → 参照元ファイルの隣 → 添付フォルダ → 名前検索 の順で解決して返す。 */
+async function serveImage(res, url) {
+  const ref = path.posix.normalize(normRel(url.searchParams.get('ref')));
+  const from = normRel(url.searchParams.get('from'));
+  if (!ref || ref.startsWith('..') || !IMG_EXT.test(ref)) return send(res, 404, { error: 'not found' });
+  const cands = [ref];
+  if (from.includes('/')) cands.push(path.posix.join(path.posix.dirname(from), ref));
+  cands.push(`${await attachDir()}/${path.posix.basename(ref)}`);
+  let found = null;
+  for (const c of cands) { const p = inVault(c); if (p && (await isFile(p))) { found = p; break; } }
+  if (!found) { try { found = await findImageByName(VAULT, path.posix.basename(ref)); } catch { /* なし */ } }
+  if (!found) return send(res, 404, { error: 'not found' });
+  const ext = path.extname(found).slice(1).toLowerCase();
+  res.writeHead(200, { 'Content-Type': IMG_MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'" });
+  return res.end(await fs.readFile(found));
+}
+
+/** OSの既定のファイルエクスプローラーで開く(ファイルなら選択状態で、フォルダならそのフォルダを開く)。 */
+function openInExplorer(p, isDir) {
+  if (process.env.MM_FAKE_OPEN) { // テスト用: 実際には開かず記録だけする
+    return fs.appendFile(process.env.MM_FAKE_OPEN, `${JSON.stringify({ path: p, isDir })}\n`);
+  }
+  const [cmd, args] = process.platform === 'win32' ? ['explorer.exe', isDir ? [p] : ['/select,', p]]
+    : process.platform === 'darwin' ? ['open', isDir ? [p] : ['-R', p]]
+      : ['xdg-open', [isDir ? p : path.dirname(p)]];
+  const c = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+  c.on('error', () => {});
+  c.unref();
+  return null;
+}
+async function revealPath(res, url) {
+  let t = (url.searchParams.get('path') || '').trim();
+  const from = normRel(url.searchParams.get('from'));
+  if (!t) return send(res, 400, { error: 'bad path' });
+  if (/^file:\/\//i.test(t)) { try { t = decodeURIComponent(new URL(t).pathname).replace(/^\/([A-Za-z]:)/, '$1'); } catch { /* そのまま */ } }
+  let target;
+  if (/^~[\\/]/.test(t) || t === '~') target = path.join(os.homedir(), t.slice(1));
+  else if (path.isAbsolute(t) || /^[A-Za-z]:[\\/]/.test(t) || t.startsWith('\\\\')) target = t;
+  else { // 相対パス: このMarkdownファイルのフォルダ → ボールト直下 の順に探す
+    const bases = [from.includes('/') ? path.resolve(VAULT, path.dirname(from)) : VAULT, VAULT];
+    target = bases.map((b) => path.resolve(b, t)).find((c) => { try { return !!fsSync.statSync(c); } catch { return false; } }) ?? path.resolve(bases[0], t);
+  }
+  let st = null;
+  try { st = await fs.stat(target); } catch { /* なし */ }
+  if (st) { await openInExplorer(target, st.isDirectory()); return send(res, 200, { ok: true, path: target }); }
+  const parent = path.dirname(target);
+  try { if (path.isAbsolute(parent) && (await fs.stat(parent)).isDirectory()) { await openInExplorer(parent, true); return send(res, 200, { ok: true, path: parent, note: 'parent' }); } } catch { /* なし */ }
+  return send(res, 404, { error: 'not found', path: target });
+}
+
 async function api(req, res, url) {
+  if (url.pathname === '/api/img' && req.method === 'GET') return serveImage(res, url);
+  if (url.pathname === '/api/upload' && req.method === 'POST') return uploadImage(req, res, url);
+  if (url.pathname === '/api/reveal' && req.method === 'POST') return revealPath(res, url);
   if (url.pathname === '/api/tree') return send(res, 200, { files: await listMd(VAULT), folders: await listDirs(VAULT) });
   if (url.pathname === '/api/rename' && req.method === 'POST') return renamePath(res, url);
   if (url.pathname === '/api/mkdir' && req.method === 'POST') {
@@ -144,6 +246,13 @@ async function serveStatic(res, pathname) {
 http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
+    // DNS rebinding 対策: 想定外の Host は拒否する
+    if (![`127.0.0.1:${PORT}`, `localhost:${PORT}`].includes(req.headers.host)) return send(res, 403, { error: 'bad host' });
+    if (url.pathname.startsWith('/api/') && req.method !== 'GET') {
+      // 他のウェブページからの勝手な更新(CSRF)対策: 更新系は専用ヘッダー必須(ヘッダー付きは他サイトからは送れない)
+      if (req.headers['x-mm-req'] !== '1') return send(res, 403, { error: 'missing header' });
+      if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) return send(res, 403, { error: 'bad origin' });
+    }
     if (url.pathname.startsWith('/api/')) await api(req, res, url);
     else await serveStatic(res, decodeURIComponent(url.pathname));
   } catch (e) { send(res, 500, { error: String(e.message || e) }); }

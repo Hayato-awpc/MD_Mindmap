@@ -50,6 +50,10 @@ body { display: flex; flex-direction: column; }
 .ac-item.sel { background: #0b6bcb; color: #fff; }
 .ac-item small { opacity: .7; }
 .nd.ext rect { fill: var(--extbg); }
+.nd .attr { font-size: 12px; fill: var(--muted); }
+.nd.plink text:not(.attr) { fill: #0a8a7a; text-decoration: underline dotted; }
+#lightbox { position: fixed; inset: 0; z-index: 30; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,.75); cursor: zoom-out; }
+#lightbox img { max-width: 92vw; max-height: 92vh; background: #fff; border-radius: 6px; }
 .nd.link.missing text { fill: #d33; text-decoration: underline dashed; }
 .nd.link .exttag, .exttag { font-size: 11px; fill: var(--muted); text-decoration: none; }
 .nd.link .fold text { fill: var(--fg); text-decoration: none; }
@@ -62,6 +66,44 @@ body { display: flex; flex-direction: column; }
 .dlabel { fill: #0b6bcb; font-size: 13px; font-weight: bold; paint-order: stroke; stroke: var(--bg); stroke-width: 4px; }
 .fold circle { fill: var(--node); stroke: var(--c); stroke-width: 1.5; }
 .fold text { font-size: 11px; fill: var(--fg); }
+#modes button.on { background: #0b6bcb; color: #fff; }
+#tblPane { display: none; flex-direction: column; min-width: 0; background: var(--bg); border-left: 1px solid var(--muted); }
+#body.mode-table #main { display: none; }
+#body.mode-table #tblPane { display: flex; flex: 1; border-left: 0; }
+#body.mode-split #tblPane { display: flex; width: 52%; flex: none; }
+.tb-bar { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; padding: 5px 8px; background: var(--bar); }
+.tb-bar button, .tb-pop button, .tb-pop select, .tb-pop input { font: inherit; font-size: 12px; padding: 2px 7px; }
+.tb-title { margin-right: 6px; max-width: 14em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tb-bar .sep { width: 1px; height: 18px; background: var(--muted); margin: 0 4px; }
+.tb-pop { display: none; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 8px; background: var(--bar); border-top: 1px solid var(--muted); font-size: 12px; }
+.chip { background: #0b6bcb; color: #fff; border-radius: 10px; padding: 1px 8px; } .chip b { cursor: pointer; margin-left: 6px; }
+.tb-cols td, .tb-cols th { padding: 1px 10px 1px 0; text-align: left; font-weight: normal; }
+.tb-wrap { flex: 1; overflow: auto; outline: none; }
+.tb { border-collapse: separate; border-spacing: 0; table-layout: fixed; font-size: 13px; }
+.tb th, .tb td { border-right: 1px solid rgba(127,127,127,.35); border-bottom: 1px solid rgba(127,127,127,.35); padding: 3px 6px; vertical-align: top; overflow: hidden; }
+.tb thead th { position: sticky; top: 0; z-index: 2; background: var(--bar); text-align: left; white-space: nowrap; cursor: pointer; position: sticky; }
+.tb thead th small { color: var(--muted); font-weight: normal; font-size: 10px; }
+.tb th.rh { position: sticky; left: 0; z-index: 1; background: var(--bar); white-space: nowrap; cursor: default; font-weight: normal; }
+.tb thead th.rh { z-index: 3; }
+.tb th.rh i { color: var(--muted); font-style: normal; margin: 0 4px; font-size: 11px; }
+.dh { cursor: grab; color: var(--muted); } .gm { cursor: pointer; color: var(--link); margin-left: 4px; }
+.mn { margin-left: 4px; color: var(--muted); } .mn:hover { color: var(--fg); }
+.rz { position: absolute; right: 0; top: 0; width: 6px; height: 100%; cursor: col-resize; }
+.tb thead th { position: sticky; } .tb thead th.th { position: sticky; }
+.tb td.cell { white-space: pre-wrap; word-break: break-word; cursor: cell; }
+.tb td.t-number { text-align: right; }
+.tb td.cur { outline: 2px solid #0b6bcb; outline-offset: -2px; background: rgba(11,107,203,.10); }
+.tb tr.currow td.cell:not(.cur) { background: rgba(11,107,203,.05); } .tb tr.chk td, .tb tr.chk th.rh { background: rgba(240,180,0,.14); }
+.tb td.bad { background: rgba(220,50,50,.15); }
+.tb .pill { background: rgba(11,107,203,.18); border-radius: 9px; padding: 0 8px; }
+.tb .wl { color: var(--link); } .tb a { color: var(--link); }
+.tb .kids { margin-left: 6px; background: var(--muted); color: var(--bg); border-radius: 8px; padding: 0 5px; font-size: 10px; }
+.tb-edit { width: 100%; box-sizing: border-box; font: inherit; border: 0; outline: 2px solid #0b6bcb; background: var(--node); color: var(--fg); resize: vertical; }
+.tb .dropL { box-shadow: inset 3px 0 #0b6bcb; } .tb .dropR { box-shadow: inset -3px 0 #0b6bcb; } .tb tr.dropT td, .tb tr.dropT th { box-shadow: inset 0 3px #0b6bcb; } .tb tr.dropB td, .tb tr.dropB th { box-shadow: inset 0 -3px #0b6bcb; }
+.tb-none, .tb-empty { color: var(--muted); padding: 24px; text-align: center; }
+.tb-msg { min-height: 1.4em; padding: 2px 10px; font-size: 12px; color: #d33; background: var(--bar); }
+.tb-menu { position: fixed; z-index: 40; background: var(--node); color: var(--fg); border: 1px solid var(--muted); border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.3); padding: 3px 0; min-width: 190px; font-size: 13px; }
+.tb-menu .mi { padding: 3px 12px; cursor: pointer; white-space: nowrap; } .tb-menu .mi:hover { background: #0b6bcb; color: #fff; } .tb-menu .mi.dis { opacity: .4; pointer-events: none; }
 #band { position: absolute; display: none; border: 1px dashed #0b6bcb; background: rgba(11,107,203,.12); pointer-events: none; }
 .nd.summary rect { stroke-dasharray: 6 3; }
 .nd.summary text { font-style: italic; }
@@ -76,6 +118,8 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
 <div id="bar">
   <button id="fxBtn" title="ファイルパネルの開閉 (Ctrl+B)">☰</button>
   <button id="backBtn" title="直前のページへ戻る (Alt+←)" disabled>← 戻る</button>
+  <span id="modes"><button data-mode="map" title="マップのみ">マップ</button><button data-mode="table" title="表のみ">表</button><button data-mode="split" title="マップと表を並べて表示">並べて</button></span>
+  <button id="mkTable" title="選択したノードの子(または選択した兄弟ノード)を行とする比較テーブルを作成">表にする</button>
   <button id="sumBtn" title="選択したノードをまとめる要約を作成 (Ctrl+])">要約 (Ctrl+])</button>
   <button id="helpBtn">ショートカット (F1)</button>
   <span id="status" data-s="ok">読み込み中…</span>
@@ -93,8 +137,10 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
   <div id="ac"></div>
   <input id="edit" type="text" spellcheck="false" autocomplete="off">
 </div>
+<section id="tblPane"></section>
 </div>
 <div id="fxMenu"></div>
+<div id="lightbox"><img alt=""></div>
 <dialog id="help">
   <h3 style="margin-top:0">ショートカット</h3>
   <table>
@@ -109,6 +155,13 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
     <tr><td>E / ▸ボタン</td><td>[[リンク]]先のマインドマップを、そのノードの下に展開 / 閉じる</td></tr>
     <tr><td>Ctrl+クリック / Ctrl+Enter</td><td>[[リンク]]先のページを開く(未作成なら確認して作成)</td></tr>
     <tr><td>Ctrl+B</td><td>ファイルパネル(左)の開閉。パネルでは、クリックで開く・右クリックで新規作成/名前の変更(F2)・ドラッグでフォルダへ移動(他ファイルのリンクも自動で更新)</td></tr>
+    <tr><td>数式 + = で確定</td><td>ノードのテキストが「1,200*3=」のように <b>= で終わり、= の前が 数字・小数点・カンマ・+ - * / ( ) だけ</b>なら、確定時に計算して「1,200*3=3,600」にします(有効数字は最大5桁。式にカンマがあれば結果の整数部を3桁区切り。全角入力・×÷も可。累乗は非対応)</td></tr>
+    <tr><td>Ctrl+クリック(<code>[C:\dir\file.xlsx]</code> / <code>[../資料/図.pdf]</code> / <code>[名前](パス)</code>)</td><td>絶対・相対パスを、既定のファイルエクスプローラーで開く(ファイルは選択状態で。相対パスはこのMarkdownのフォルダ基準)</td></tr>
+    <tr><td>画像をドロップ / Ctrl+V</td><td>画像を attachments フォルダに保存し、ノードの本文に <code>![[…]]</code> を追加して、サムネイル表示(クリックで拡大)。空白にドロップするとフローティングトピックになります</td></tr>
+    <tr><td>「表にする」 / マップ・表・並べて</td><td>選択した兄弟ノード(または、子を持つノード)を行とする<b>比較テーブル</b>を作ります。行=親の直下の子ノード、セル=行ノードの本文の「列名:: 値」。表の編集はそのままノードに保存され、マップと表は同じデータの別表示です</td></tr>
+    <tr><td>表: 矢印 / Tab / Enter・F2 / 文字キー</td><td>セル移動 / 次のセル(最後のセルで新しい行) / 編集(Enter で確定・下へ、Esc で取消) / そのまま入力して編集開始。Delete=セルを空に、Alt+↑↓=行を移動、Ctrl+Z/Y=元に戻す</td></tr>
+    <tr><td>表: 見出し ▾ / 見出しクリック</td><td>列の名前・型(テキスト/数値/真偽値/選択肢/URL/日付)・選択肢・地図に表示・隠す・移動・削除 / 並べ替え(昇順→降順→解除。表示のみで、「この並びをマップに反映」で確定)。見出しのドラッグで列の並べ替え、境界のドラッグで列幅</td></tr>
+    <tr><td>表: ⠿ / チェック / ⤴ / CSV</td><td>⠿ドラッグで行の並べ替え / チェックで複数行の複製・削除 / ⤴でそのノードをマップに表示 / CSV出力・取込(Excelの Shift_JIS も可)。Ctrl+C/V で、セル・行・複数セル(タブ区切り)をコピー・貼り付け</td></tr>
     <tr><td>Alt+←</td><td>直前のページへ戻る</td></tr>
     <tr><td>Ctrl+Z / Ctrl+Y</td><td>元に戻す / やり直し</td></tr>
     <tr><td>Ctrl+S</td><td>今すぐ保存</td></tr>

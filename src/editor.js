@@ -354,6 +354,49 @@ export class Editor {
     return node;
   }
 
+  /** ノードの本文(見出しの下の行)を置き換える。属性・列定義・画像の埋め込みなどの編集に使う。 */
+  setNote(node, lines) {
+    const old = node.note;
+    if (old.length === lines.length && old.every((l, i) => l === lines[i])) return node;
+    this.#run({ do: () => { node.note = lines; }, undo: () => { node.note = old; } });
+    return node;
+  }
+
+  /** fn の中で行った操作を、1回のUndoにまとめる(列の削除+各行の属性削除、など)。 */
+  batch(fn) {
+    const mark = this.history.size;
+    const r = fn();
+    this.history.mergeSince(mark);
+    return r;
+  }
+
+  /** 指定位置に新しい子ノードを入れる(index は子リスト内の位置)。 */
+  insertChild(parent, index, text = '') {
+    const node = makeNode(text);
+    this.#run(this.#insertCmd(parent, index, node));
+    return node;
+  }
+
+  /** ノードを子孫・本文ごと複製して、直後に挿入する。 */
+  duplicate(node) {
+    const f = this.find(node);
+    if (!f || !f.parent) return null;
+    const map = new Map();
+    const clone = (n) => {
+      const meta = { ...n.meta };
+      delete meta.pos;
+      const c = { text: n.text, level: 0, raw: null, dirty: true, meta, note: [...n.note], children: [] };
+      map.set(n, c);
+      c.children = n.children.map(clone);
+      return c;
+    };
+    const copy = clone(node);
+    for (const [o, c] of map) if (isSummary(o)) c.targets = o.targets.map((t) => map.get(t)).filter(Boolean); // 要約の対象を複製側へ付け替える
+    this.#run(this.#insertCmd(f.parent, f.index + 1, copy));
+    this.adopt([...map.values()]);
+    return copy;
+  }
+
   /** リンク先ページの展開/非展開(<!-- mm:expand --> として保存される)。 */
   toggleExpand(node) {
     const was = node.meta.expand;

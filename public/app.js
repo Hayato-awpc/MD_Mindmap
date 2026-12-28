@@ -1,7 +1,12 @@
 import { parse, serialize, isMindmap, isSummary } from '/src/markdown.js';
 import { Editor } from '/src/editor.js';
 import { History, ownersOf } from '/src/history.js';
-import { firstLink, resolveLink, pagePathFor } from '/src/links.js';
+import { firstLink, resolveLink, pagePathFor, findPathLink, findImages, IMAGE_EXT } from '/src/links.js';
+import { readTable, displayValue } from '/src/table.js';
+import { allProps, appendLines } from '/src/props.js';
+import * as T from '/src/table-ops.js';
+import { createTableView } from '/tableview.js';
+import { evalNodeText } from '/src/calc.js';
 
 const $ = (s) => document.querySelector(s);
 const svg = $('#svg'), gView = $('#view'), input = $('#edit'), statusEl = $('#status');
@@ -34,7 +39,7 @@ const resolve = (target, from) => {
 };
 const S = {
   main: null, sel: null, multi: new Set(), editing: null, drag: null, floatDrag: null,
-  view: { x: 60, y: 60, k: 1 }, note: '', nav: [],
+  view: { x: 60, y: 60, k: 1 }, note: '', nav: [], mode: localStorage.getItem('mm.mode') || 'map', tableNode: null,
 };
 const selNodes = () => (S.multi.size ? [...S.multi] : S.sel ? [S.sel] : []);
 const pageOf = (n) => owner.get(n);
@@ -69,6 +74,27 @@ function startLoad(path) { // 展開のための非同期読み込み(読み込�
   return F;
 }
 
+/* ================= 比較テーブルの定義(本文の mmtable ブロック)=================
+ * note 配列は編集のたびに新しい配列に置き換わるので、配列をキーにキャッシュできる。 */
+const tableCache = new WeakMap();
+function tableOf(node) {
+  let d = tableCache.get(node.note);
+  if (d === undefined) { d = readTable(node.note); tableCache.set(node.note, d); }
+  return d;
+}
+let dparent = new Map(); // 表示中のノード → データ上の親ノード(展開したリンク先では、そのページのルート)
+/** 地図のノード名の下に出す属性(親の表で「マップに表示」にした列。最大 maxAttrs 件、既定3件)。 */
+function attrLines(def, row) {
+  const props = allProps(row.note), max = def.maxAttrs ?? 3, out = [];
+  for (const id of def.show) {
+    const col = def.columns.find((c) => c.id === id);
+    const v = col && !col.hidden ? displayValue(col, props[id]) : null;
+    if (v != null) out.push(`${col.name}: ${v}`);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
 /* ================= リンクと展開 =================  */
 function expansion(res, chain) {
   if (!res) return { state: 'missing' };
@@ -83,17 +109,19 @@ function expansion(res, chain) {
 }
 
 /** ノードから表示項目のツリーを作る。展開中のリンクノードは、リンク先ページのルート直下の子を子として持つ。 */
-function build(n, F, chain, depth, parent) {
+function build(n, F, chain, depth, parent, pdata = null) {
   const link = firstLink(n.text);
   const res = link ? resolve(link.target, F.path) : null;
   const exp = n.meta.expand && link ? expansion(res, chain) : null;
   const ok = exp?.state === 'ok';
   const hideOwn = ok || exp?.state === 'loading';
   const list = ok ? exp.root.children : hideOwn ? [] : n.children; // 展開中は元ページの内容のみ表示する
-  const it = { n, F, depth, parent, link, res, exp, kids: [], sums: [], nKids: list.filter((c) => !isSummary(c)).length, childParent: ok ? exp.root : n };
+  const def = pdata ? tableOf(pdata) : null;
+  const it = { n, F, depth, parent, link, res, exp, plink: findPathLink(n.text), imgs: findImages(n.note), attrs: def && !def.error && def.show.length && !isSummary(n) ? attrLines(def, n) : [], kids: [], sums: [], nKids: list.filter((c) => !isSummary(c)).length, childParent: ok ? exp.root : n };
   if (!n.meta.fold) {
     const cF = ok ? exp.F : F, cChain = ok ? [...chain, exp.path] : chain;
-    for (const c of list) (isSummary(c) ? it.sums : it.kids).push(build(c, cF, cChain, depth + 1, it));
+    if (ok) dparent.set(exp.root, n);
+    for (const c of list) { dparent.set(c, it.childParent); (isSummary(c) ? it.sums : it.kids).push(build(c, cF, cChain, depth + 1, it, it.childParent)); }
   }
   return it;
 }
@@ -108,10 +136,24 @@ function wrap(text) {
   lines.push(cur);
   return lines;
 }
+const AH = 16, TW = 104, TH = 78, ATTR_FONT = '12px "Yu Gothic UI", Meiryo, system-ui, sans-serif';
+function fitText(text, maxw) { // 幅に収まるよう末尾を「…」で省略する
+  if (ctx.measureText(text).width <= maxw) return text;
+  let t = text;
+  while (t.length > 1 && ctx.measureText(`${t}…`).width > maxw) t = t.slice(0, -1);
+  return `${t}…`;
+}
 function measure(it, x) {
   const lines = wrap(it.n.text);
-  const w = Math.max(MINW, ...lines.map((l) => ctx.measureText(l).width + PADX * 2));
-  Object.assign(it, { x, w, h: lines.length * LH + PADY * 2, lines });
+  let w = Math.max(MINW, ...lines.map((l) => ctx.measureText(l).width + PADX * 2));
+  ctx.font = ATTR_FONT;
+  const attrs = it.attrs.map((a) => fitText(a, MAXW - PADX * 2));
+  for (const a of attrs) w = Math.max(w, ctx.measureText(a).width + PADX * 2);
+  ctx.font = FONT;
+  const nimg = Math.min(it.imgs.length, 3);
+  if (nimg) w = Math.max(w, nimg * (TW + 6) - 6 + PADX * 2);
+  const textH = lines.length * LH, attrH = attrs.length ? attrs.length * AH + 2 : 0;
+  Object.assign(it, { x, w, h: textH + attrH + (nimg ? TH + 8 : 0) + PADY * 2, lines, attrs, nimg, textH, attrH });
 }
 function place(it, x, top) {
   measure(it, x);
@@ -162,6 +204,7 @@ const TAGS = {
 };
 function render() {
   items = [];
+  dparent = new Map();
   const F0 = S.main;
   const trees = F0.doc.roots.map((r) => build(r, F0, [F0.path], 0, null));
   let top = 0;
@@ -175,13 +218,24 @@ function render() {
   const isSel = (n) => n === S.sel || S.multi.has(n);
   const group = (it, cls, color, inner = '') => {
     const i = items.push(it) - 1;
-    const text = it.lines.map((l, li) => `<text x="${PADX}" y="${PADY + LH * li + 15}">${esc(l)}</text>`).join('');
+    let text = it.lines.map((l, li) => `<text x="${PADX}" y="${PADY + LH * li + 15}">${esc(l)}</text>`).join('');
+    text += it.attrs.map((a, ai) => `<text class="attr" x="${PADX}" y="${PADY + it.textH + 2 + AH * ai + 12}">${esc(a)}</text>`).join('');
+    if (it.nimg) {
+      const y0 = PADY + it.textH + it.attrH + 4;
+      text += it.imgs.slice(0, 3).map((ref, k) => `<image data-img="${esc(ref)}" href="/api/img?ref=${enc(ref)}&amp;from=${enc(it.F.path)}" x="${PADX + k * (TW + 6)}" y="${y0}" width="${TW}" height="${TH}" preserveAspectRatio="xMidYMid meet"/>`).join('');
+      if (it.imgs.length > 3) text += `<text class="attr" x="${it.w - PADX}" y="${y0 + TH + 12}" text-anchor="end">+${it.imgs.length - 3}枚</text>`;
+    }
     let tip = '';
+    if (!it.link && it.plink) tip = `<title>${esc(it.plink.kind === 'url' ? `${it.plink.url}\nCtrl+クリックでブラウザで開く` : `${it.plink.path}\nCtrl+クリックでエクスプローラーで開く`)}</title>`;
     if (it.link) {
       tip = it.res
         ? `${it.link.target} → ${it.res.path}${it.res.ambiguous ? '(同名のファイルが複数あります: ' + it.res.candidates.join(', ') + ')' : ''}\nCtrl+クリックで開く`
         : `${it.link.target}(未作成)\nCtrl+クリックで作成して開く`;
       tip = `<title>${esc(tip)}</title>`;
+    }
+    if (it.attrs.length || it.nimg) { // 詳細な値(全属性)はツールチップで確認できる
+      const all = Object.entries(allProps(it.n.note)).map(([k, v]) => `${k}: ${v.replace(/\n/g, ' ')}`).join('\n');
+      if (all) tip = tip.replace('</title>', `${tip ? '\n' : ''}${esc(all)}</title>`) || `<title>${esc(all)}</title>`;
     }
     return `<g class="${cls}" data-i="${i}" style="--c:${color}" transform="translate(${it.x} ${it.y - it.h / 2})">${tip}<rect width="${it.w}" height="${it.h}" rx="8"/>${text}${inner}</g>`;
   };
@@ -193,7 +247,7 @@ function render() {
       edges += `<path d="M${x1} ${pb.y}C${mx} ${pb.y} ${mx} ${it.y} ${x2} ${it.y}" stroke="${color}"/>`;
     }
     const cls = ['nd', it.depth === 0 && 'root', isFloat(it) && 'floating', isSel(n) && 'sel', S.drag?.nodes.has(n) && 'dim',
-      it.link && (it.res ? 'link' : 'link missing'), it.F !== S.main && 'ext'].filter(Boolean).join(' ');
+      it.link && (it.res ? 'link' : 'link missing'), !it.link && it.plink && 'plink', it.F !== S.main && 'ext'].filter(Boolean).join(' ');
     let inner = '', bx = it.w + 10;
     if (it.exp) {
       const tag = it.exp.state === 'ok' ? `↳ ${it.exp.path}` : TAGS[it.exp.state];
@@ -219,6 +273,8 @@ function render() {
   trees.forEach((t) => draw(t, '#555', null));
   gView.innerHTML = `<g class="edges">${edges}</g>${nodes}`;
   applyView();
+  resolveTableContext();
+  if (S.mode !== 'map') tv.refresh(); // 表は、地図と同じデータから毎回描き直す
 }
 function applyView() {
   const { x, y, k } = S.view;
@@ -229,6 +285,7 @@ function ensureVisible(n) {
   const b = itemOf(n);
   if (!b) return;
   const r = svg.getBoundingClientRect(), { x, y, k } = S.view, m = 40;
+  if (!r.width) return; // 表だけの表示中は地図が隠れている
   const left = x + b.x * k, right = x + (b.x + b.w) * k, top = y + (b.y - b.h / 2) * k, bottom = y + (b.y + b.h / 2) * k;
   if (left < m) S.view.x += m - left; else if (right > r.width - m) S.view.x -= right - (r.width - m);
   if (top < m) S.view.y += m - top; else if (bottom > r.height - m) S.view.y -= bottom - (r.height - m);
@@ -266,7 +323,7 @@ async function save(F, force = false) {
   try {
     const r = await fetch(`/api/file?path=${enc(F.path)}`, {
       method: 'PUT', body: content,
-      headers: { 'x-base-mtime': String(F.mtime), ...(force ? { 'x-force': '1' } : {}) },
+      headers: { 'x-mm-req': '1', 'x-base-mtime': String(F.mtime), ...(force ? { 'x-force': '1' } : {}) },
     });
     if (r.status === 409) { F.conflict = true; showConflict(); }
     else if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -357,12 +414,23 @@ async function goBack() {
 }
 async function createPage(rel) {
   const title = rel.replace(/\.md$/i, '').split('/').pop();
-  const r = await fetch(`/api/file?path=${enc(rel)}`, { method: 'PUT', body: `---\ntype: mindmap\n---\n# ${title}\n` });
+  const r = await fetch(`/api/file?path=${enc(rel)}`, { method: 'PUT', headers: { 'x-mm-req': '1' }, body: `---\ntype: mindmap\n---\n# ${title}\n` });
   if (r.status === 409) { alert('同名のファイルが既にあります'); return false; }
   if (!r.ok) { alert('作成に失敗しました'); return false; }
   await refreshFiles(rel);
   await openPage(rel);
   return true;
+}
+/** 「[パス]」「[表示名](パス)」を、既定のファイルエクスプローラーで開く(URLはブラウザで開く)。 */
+async function openPathLink(it) {
+  const pl = it.plink;
+  if (pl.kind === 'url') { window.open(pl.url, '_blank', 'noopener'); return; }
+  try {
+    const r = await fetch(`/api/reveal?path=${enc(pl.path)}&from=${enc(it.F.path)}`, { method: 'POST', headers: { 'x-mm-req': '1' } });
+    if (r.status === 404) flash(`見つかりません: ${pl.path}`);
+    else if (!r.ok) flash('エクスプローラーを開けませんでした');
+    else if ((await r.json()).note === 'parent') flash('ファイルが無いため、親フォルダを開きました');
+  } catch { flash('エクスプローラーを開けませんでした'); }
 }
 function openLink(it) {
   if (it.res) return openPage(it.res.path);
@@ -494,7 +562,7 @@ async function fxCommit(value) {
     await createPage((e.parent ? `${e.parent}/` : '') + value.replace(/\.md$/i, '') + '.md');
   } else if (e.mode === 'dir') {
     const rel = (e.parent ? `${e.parent}/` : '') + value;
-    const r = await fetch(`/api/mkdir?path=${enc(rel)}`, { method: 'POST' });
+    const r = await fetch(`/api/mkdir?path=${enc(rel)}`, { method: 'POST', headers: { 'x-mm-req': '1' } });
     if (r.status === 409) alert('同じ名前のフォルダ/ファイルが既にあります');
     else if (!r.ok) alert('フォルダを作成できませんでした');
     else { fxOpen.add(rel); fxReveal(rel); saveOpen(); fxSel = { path: rel, kind: 'folder' }; await refreshFiles(); }
@@ -510,7 +578,7 @@ async function fxCommit(value) {
 async function movePath(from, to, kind) {
   if (from === to) { fxRender(); return false; }
   await saveAll(); // 未保存の編集を先に書き出す(古い内容でリンクを書き換えないため)
-  const r = await fetch(`/api/rename?from=${enc(from)}&to=${enc(to)}`, { method: 'POST' });
+  const r = await fetch(`/api/rename?from=${enc(from)}&to=${enc(to)}`, { method: 'POST', headers: { 'x-mm-req': '1' } });
   if (r.status === 409) { alert('同じ名前のファイル/フォルダが既にあります'); fxRender(); return false; }
   if (!r.ok) { alert('名前の変更・移動に失敗しました'); fxRender(); return false; }
   const j = await r.json();
@@ -725,7 +793,7 @@ function endEdit(commit) {
   input.style.display = 'none';
   acHide();
   input.blur(); // フォーカスを残すと、次のキー操作が画面側に届かない
-  const text = input.value.replace(/[\r\n]+/g, ' ');
+  let text = input.value.replace(/[\r\n]+/g, ' ');
   const F = pageOf(e.node);
   if (e.isNew && (!commit || text.trim() === '')) {
     const parent = F.ed.find(e.node)?.parent ?? null;
@@ -733,6 +801,11 @@ function endEdit(commit) {
     S.sel = e.node.targets?.[0] ?? parent ?? S.main.doc.roots[0] ?? null;
     touch(F); render();
     return null;
+  }
+  if (commit) { // 「数式=」で終わるテキストは、確定時に計算して「数式=結果」にする
+    const calc = evalNodeText(text);
+    if (calc?.text) text = calc.text;
+    else if (calc?.error) flash(calc.error);
   }
   if (commit && text !== e.old && text.trim() !== '') {
     F.ed.setText(e.node, text);
@@ -861,7 +934,8 @@ let spaceDown = false, spaceUsed = false;
 document.addEventListener('keydown', (e) => {
   if (e.isComposing || e.keyCode === 229) return;
   const tag = e.target.tagName;
-  if (S.editing || tag === 'SELECT' || tag === 'INPUT' || tag === 'TEXTAREA' || e.target.closest?.('#side') || help.open || !S.main) return;
+  if (lightbox.style.display === 'flex') { if (e.key === 'Escape') closeLightbox(); return; }
+  if (S.editing || tag === 'SELECT' || tag === 'INPUT' || tag === 'TEXTAREA' || e.target.closest?.('#side, #tblPane') || help.open || !S.main) return;
   if (drag) { if (e.key === 'Escape') { e.preventDefault(); cancelDrag(); } return; }
   if (press?.float) { if (e.key === 'Escape') { e.preventDefault(); S.floatDrag = null; press = null; render(); } return; }
   const n = S.sel, mod = e.ctrlKey || e.metaKey;
@@ -876,7 +950,7 @@ document.addEventListener('keydown', (e) => {
     else if (k === 'a') { stop(); const all = items.map((i) => i.n); setSelection(new Set(all), all[0]); }
     else if (e.key === ']') { stop(); makeSummary(); }
     else if (k === 'b') { stop(); toggleSide(); }
-    else if (e.key === 'Enter') { stop(); const it = n && itemOf(n); if (it?.link) openLink(it); }
+    else if (e.key === 'Enter') { stop(); const it = n && itemOf(n); if (it?.link) openLink(it); else if (it?.plink) openPathLink(it); }
     return;
   }
   if (e.key === ' ') { // Space: 押している間はパン用、離したときにドラッグしていなければ編集開始
@@ -917,6 +991,7 @@ let ov = null;       // ドラッグ中の表示用オーバーレイ
 let band = null;     // 空白ドラッグによる範囲選択
 let lastClick = { n: null, t: 0 };
 let lastBlank = null;
+let imgClick = null; // サムネイルを押下中(動かさずに離したら拡大表示)
 const NS = 'http://www.w3.org/2000/svg';
 const subtreeSet = (n, o = new Set()) => { o.add(n); n.children.forEach((c) => subtreeSet(c, o)); return o; };
 const toView = (e) => {
@@ -1040,6 +1115,9 @@ svg.addEventListener('pointerdown', (e) => {
     if (e.target.closest('[data-expand]')) { S.sel = n; toggleExpand(n); return; }
     if (e.target.closest('[data-fold]')) { S.sel = n; mutate(pageOf(n), () => pageOf(n).ed.toggleFold(n)); return; }
     if ((e.ctrlKey || e.metaKey) && it.link) { lastClick = { n: null, t: 0 }; S.sel = n; openLink(it); return; } // Ctrl+クリック: リンク先ページを開く
+    if ((e.ctrlKey || e.metaKey) && it.plink) { lastClick = { n: null, t: 0 }; S.sel = n; openPathLink(it); return; } // Ctrl+クリック: パスをエクスプローラーで開く
+    const imgEl = e.target.closest?.('[data-img]');
+    imgClick = imgEl ? { ref: imgEl.dataset.img, from: it.F.path, x: e.clientX, y: e.clientY } : null;
     if (e.ctrlKey || e.metaKey || e.shiftKey) { // 選択の追加・解除
       const cur = new Set(selNodes());
       if (cur.has(n)) cur.delete(n); else cur.add(n);
@@ -1094,7 +1172,12 @@ svg.addEventListener('pointermove', (e) => {
     applyView();
   }
 });
-svg.addEventListener('pointerup', () => {
+svg.addEventListener('pointerup', (e) => {
+  if (imgClick) { // サムネイルのクリック → 拡大表示(ドラッグ移動した場合は開かない)
+    const ic = imgClick;
+    imgClick = null;
+    if (!drag && Math.hypot(e.clientX - ic.x, e.clientY - ic.y) < 5) openLightbox(ic.ref, ic.from);
+  }
   if (press?.float) {
     const fd = S.floatDrag;
     S.floatDrag = null;
@@ -1134,6 +1217,126 @@ svg.addEventListener('wheel', (e) => {
   else { v.x -= e.deltaX; v.y -= e.deltaY; }
   applyView();
 }, { passive: false });
+
+/* ================= 比較テーブル(地図と同じデータの別表示) =================
+ * 表の親ノード S.tableNode の直下の子ノードが行。選択が表の外に移ったら、選択ノードを含む最も近い表へ切り替える。 */
+const body = $('#body');
+const tv = createTableView($('#tblPane'), {
+  node: () => S.tableNode,
+  pageOf,
+  sel: () => S.sel,
+  parentOf: (n) => dparent.get(n),
+  selectNode: (n) => { S.sel = n; S.multi = new Set(); render(); ensureVisible(n); },
+  changed: (F) => { touch(F); render(); },
+  undo: (redo) => doUndoRedo(redo),
+  confirm: (m) => confirm(m),
+  flash: (m) => flash(m),
+  showInMap: (n) => { if (S.mode === 'table') setMode('split'); S.sel = n; S.multi = new Set(); render(); ensureVisible(n); },
+  openLinkText: (text, row) => {
+    const F = pageOf(row), wl = firstLink(text);
+    if (wl) {
+      const res = resolve(wl.target, F.path);
+      if (res) openPage(res.path); else if (confirm(`「${wl.target}」はまだありません。作成して開きますか?`)) createPage(pagePathFor(wl.target));
+      return true;
+    }
+    const pl = findPathLink(text);
+    if (pl) { openPathLink({ plink: pl, F }); return true; }
+    return false;
+  },
+});
+function resolveTableContext() {
+  const t = S.tableNode;
+  const alive = t && pageOf(t)?.ed.find(t) && tableOf(t);
+  if (alive) {
+    if (!S.sel) return;
+    for (let n = S.sel; n; n = dparent.get(n)) if (n === t) return; // 選択が現在の表の中(表の親・行・行の詳細)なら、そのまま
+  }
+  for (let n = S.sel; n; n = dparent.get(n)) if (tableOf(n)) { S.tableNode = n; return; }
+  if (!alive) S.tableNode = null;
+}
+function tableTarget(nodes) {
+  if (!nodes.length) return { error: '表にするノードを選択してください' };
+  if (nodes.length > 1) { // 兄弟ノードを複数選択 → その親に表を付ける
+    const par = dparent.get(nodes[0]);
+    if (!par || !nodes.every((n) => dparent.get(n) === par)) return { error: '表にするには、同じ親を持つノードを選んでください' };
+    return { parent: par };
+  }
+  const n = nodes[0], own = itemOf(n)?.childParent ?? n;
+  if (tableOf(n)) return { parent: n };
+  const par = dparent.get(n);
+  return { parent: own.children.some((c) => !isSummary(c)) || !par ? own : par }; // 子を持つ → そのノードの子が行 / 葉 → 兄弟が行(親に表を付ける)
+}
+function makeTable() {
+  const tg = tableTarget(selNodes());
+  if (tg.error) { flash(tg.error); return; }
+  const F = pageOf(tg.parent);
+  if (T.createTable(F.ed, tg.parent)) { touch(F); flash(`「${tg.parent.text || '(無題)'}」の子ノードを行とする表を作成しました`); }
+  S.tableNode = tg.parent;
+  if (S.mode === 'map') setMode('split'); else render();
+}
+function setMode(m) {
+  S.mode = m;
+  localStorage.setItem('mm.mode', m);
+  body.className = `mode-${m}`;
+  document.querySelectorAll('#modes button').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
+  if (S.main) render();
+}
+document.querySelectorAll('#modes button').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
+$('#mkTable').addEventListener('click', makeTable);
+setMode(S.mode);
+
+/* ================= 画像のドラッグ&ドロップ・貼り付け =================
+ * 画像を添付フォルダ(既定: attachments)へ保存し、ノードの本文に ![[パス]] を追加する(Obsidianと同じ埋め込み形式)。
+ * ノードの上にドロップ → そのノードに追加 / 空白にドロップ → フローティングトピックとして追加 / Ctrl+V → 選択中のノードに追加 */
+const lightbox = $('#lightbox');
+const isImageFile = (f) => f.type.startsWith('image/') || IMAGE_EXT.test(f.name);
+function openLightbox(ref, from) {
+  lightbox.querySelector('img').src = `/api/img?ref=${enc(ref)}&from=${enc(from)}`;
+  lightbox.style.display = 'flex';
+}
+const closeLightbox = () => { lightbox.style.display = 'none'; lightbox.querySelector('img').removeAttribute('src'); };
+lightbox.addEventListener('click', closeLightbox);
+const stamp = () => new Date().toISOString().replace(/\D/g, '').slice(0, 14);
+async function attachImages(imgFiles, node, pos) {
+  const refs = [];
+  for (const f of imgFiles) {
+    const ext = (f.type.split('/')[1] || 'png').replace('jpeg', 'jpg').replace(/\+.*/, '');
+    const name = !f.name || /^image\.\w+$/.test(f.name) ? `Pasted image ${stamp()}.${ext}` : f.name; // クリップボードの画像は名前が無いので日時で付ける
+    const r = await fetch(`/api/upload?name=${enc(name)}`, { method: 'POST', headers: { 'x-mm-req': '1' }, body: f });
+    if (r.ok) refs.push((await r.json()).path); else flash(`画像を保存できませんでした: ${name}`);
+  }
+  if (!refs.length) return;
+  const lines = refs.map((p) => `![[${p}]]`);
+  let target = node, F = node ? pageOf(node) : S.main;
+  F.ed.batch(() => {
+    if (!target) { // 空白へのドロップ: 画像のファイル名を見出しにしたフローティングトピックを作る
+      target = F.ed.addFloating(refs[0].split('/').pop().replace(/\.[^.]+$/, ''), { x: pos.x - 30, y: pos.y });
+      owner.set(target, F);
+    }
+    F.ed.setNote(target, appendLines(target.note, lines));
+  });
+  touch(F);
+  S.sel = target; S.multi = new Set();
+  render();
+  flash(`画像を追加しました(${refs.map((p) => p.split('/').pop()).join(', ')})`);
+}
+const itemAtPoint = (p) => items.find((b) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y - b.h / 2 && p.y <= b.y + b.h / 2) ?? null;
+svg.addEventListener('dragover', (e) => { if (e.dataTransfer?.types?.includes('Files')) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+svg.addEventListener('drop', (e) => {
+  const imgFiles = [...(e.dataTransfer?.files ?? [])].filter(isImageFile);
+  if (!e.dataTransfer?.files?.length) return;
+  e.preventDefault();
+  if (!imgFiles.length) { flash('画像ファイル以外は追加できません'); return; }
+  const p = toView(e);
+  attachImages(imgFiles, itemAtPoint(p)?.n ?? null, p);
+});
+document.addEventListener('paste', (e) => {
+  if (S.editing || e.target.closest?.('input, textarea, #tblPane') || !S.main || !S.sel) return;
+  const imgFiles = [...(e.clipboardData?.files ?? [])].filter(isImageFile);
+  if (!imgFiles.length) return;
+  e.preventDefault();
+  attachImages(imgFiles, S.sel, null);
+});
 
 /* ================= 起動 =================  */
 (async () => {

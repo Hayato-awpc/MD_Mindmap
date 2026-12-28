@@ -65,3 +65,44 @@ export function rewriteLinks(text, fromPath, oldFiles, mapping, newFiles) {
   });
   return { text: out, count };
 }
+
+/* ---------------- パスのリンク・画像の埋め込み ---------------- */
+const ABS_PATH = /^(?:[A-Za-z]:[\\/]|\\\\|\/|~[\\/]|file:\/\/)/;
+const REL_PATH = /^\.{1,2}[\\/]/;
+const looksLikePath = (c) => ABS_PATH.test(c) || REL_PATH.test(c) || (/[\\/]/.test(c) && (/\.[A-Za-z0-9]{1,8}$/.test(c) || /[\\/]$/.test(c)));
+
+/**
+ * ノードのテキスト中の「[パス]」または「[表示名](パス)」(絶対パス・相対パス)。[[Wikiリンク]] と ![画像] は対象外。
+ * @returns {{kind:'path'|'url', path?:string, url?:string, label:string}|null}
+ */
+export function findPathLink(text) {
+  const found = [];
+  for (const m of text.matchAll(/(?<!!)\[([^\][]*)\]\(([^)\n]+)\)/g)) {
+    let t = m[2].trim().replace(/^<|>$/g, '');
+    try { t = decodeURI(t); } catch { /* そのまま */ }
+    if (/^https?:\/\//i.test(t)) found.push({ i: m.index, kind: 'url', url: t, label: m[1] });
+    else if (t) found.push({ i: m.index, kind: 'path', path: t, label: m[1] || t });
+  }
+  for (const m of text.matchAll(/(?<![[!\]])\[([^[\]\n]+)\](?![\]([])/g)) {
+    const c = m[1].trim();
+    if (looksLikePath(c)) found.push({ i: m.index, kind: 'path', path: c, label: c });
+  }
+  found.sort((a, b) => a.i - b.i);
+  const f = found[0];
+  return f ? (({ i, ...rest }) => rest)(f) : null;
+}
+
+export const IMAGE_EXT = /\.(png|jpe?g|gif|webp|svg|bmp|avif)$/i;
+/** 本文の行から画像の埋め込み(![[画像]] / ![代替](パス))を集める。外部URLは対象外。 */
+export function findImages(note) {
+  const out = [];
+  for (const line of note) {
+    for (const m of line.matchAll(/!\[\[([^\]|#]+)(?:[^\]]*)\]\]/g)) if (IMAGE_EXT.test(m[1].trim())) out.push(m[1].trim());
+    for (const m of line.matchAll(/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) {
+      let t = m[1].replace(/^<|>$/g, '');
+      try { t = decodeURI(t); } catch { /* そのまま */ }
+      if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(t) && IMAGE_EXT.test(t)) out.push(t);
+    }
+  }
+  return out;
+}

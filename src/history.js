@@ -35,6 +35,9 @@ export class History {
       owners: cs.flatMap(ownersOf),
     });
   }
+  /** 履歴の件数。size を覚えておき、後で mergeSince(mark) で「その後の操作」を1つのUndoにまとめる。 */
+  get size() { return this.#undo.length; }
+  mergeSince(mark) { const n = this.#undo.length - mark; if (n > 1) this.merge(n); }
   get canUndo() { return this.#undo.length > 0; }
   get canRedo() { return this.#redo.length > 0; }
   clear() { this.#undo.length = 0; this.#redo.length = 0; }
