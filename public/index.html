@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MD Mindmap</title>
+<style>
+:root { --bg:#fafafa; --fg:#222; --node:#fff; --bar:#ececec; --muted:#777; --link:#0b6bcb; color-scheme: light dark; }
+@media (prefers-color-scheme: dark) { :root { --bg:#1e1e1e; --fg:#e6e6e6; --node:#2b2b2b; --bar:#2a2a2a; --muted:#999; --link:#6cb2ff; } }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font: 14px "Yu Gothic UI", Meiryo, system-ui, sans-serif; }
+body { display: flex; flex-direction: column; }
+#bar { display: flex; gap: 8px; align-items: center; padding: 6px 10px; background: var(--bar); }
+#bar select, #bar button { font: inherit; padding: 3px 8px; }
+#status { margin-left: auto; color: var(--muted); cursor: default; }
+#status[data-s="err"], #status[data-s="conflict"] { color: #d33; cursor: pointer; font-weight: bold; }
+#banner { display: none; padding: 6px 10px; background: #fff3cd; color: #553; }
+#banner button { margin-left: 8px; font: inherit; }
+#main { position: relative; flex: 1; min-height: 0; }
+#svg { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; user-select: none; }
+#svg.panning { cursor: grabbing; }
+.edges path { fill: none; stroke-width: 2.5; stroke-linecap: round; }
+.nd { cursor: pointer; }
+.nd rect { fill: var(--node); stroke: var(--c); stroke-width: 2; }
+.nd text { fill: var(--fg); font-size: 14px; }
+.nd.root rect { fill: var(--c); }
+.nd.root text { fill: #fff; }
+.nd.link text { fill: var(--link); text-decoration: underline; }
+.nd.sel rect { stroke-width: 4; filter: drop-shadow(0 0 3px var(--c)); }
+.fold circle { fill: var(--node); stroke: var(--c); stroke-width: 1.5; }
+.fold text { font-size: 11px; fill: var(--fg); }
+#edit { position: absolute; display: none; border: 2px solid #0b6bcb; border-radius: 6px; padding: 0 10px; background: var(--node); color: var(--fg); font-family: inherit; outline: none; }
+dialog { border: 1px solid var(--muted); border-radius: 8px; background: var(--bg); color: var(--fg); }
+dialog table { border-collapse: collapse; }
+dialog td { padding: 3px 14px 3px 0; }
+dialog td:first-child { font-family: monospace; white-space: nowrap; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <select id="files" title="ファイル"></select>
+  <button id="new">新規</button>
+  <button id="helpBtn">ショートカット (F1)</button>
+  <span id="status" data-s="ok">読み込み中…</span>
+</div>
+<div id="banner"></div>
+<div id="main">
+  <svg id="svg"><g id="view"></g></svg>
+  <input id="edit" type="text" spellcheck="false" autocomplete="off">
+</div>
+<dialog id="help">
+  <h3 style="margin-top:0">ショートカット</h3>
+  <table>
+    <tr><td>Tab</td><td>子ノードを追加して編集</td></tr>
+    <tr><td>Enter</td><td>兄弟ノードを追加して編集(編集中は確定)</td></tr>
+    <tr><td>F2 / Space</td><td>テキスト編集</td></tr>
+    <tr><td>Tab(編集中)</td><td>確定して子ノードを追加</td></tr>
+    <tr><td>Esc</td><td>編集キャンセル / 選択解除</td></tr>
+    <tr><td>↑ ↓ ← →</td><td>ノード間の移動(←親 →子 ↑↓同階層)</td></tr>
+    <tr><td>Delete / Backspace</td><td>ノードと子孫を削除</td></tr>
+    <tr><td>/</td><td>折りたたみ / 展開</td></tr>
+    <tr><td>Ctrl+Z / Ctrl+Y</td><td>元に戻す / やり直し</td></tr>
+    <tr><td>Ctrl+S</td><td>今すぐ保存</td></tr>
+    <tr><td>Ctrl+ホイール</td><td>ズーム(Ctrl+0 で等倍)</td></tr>
+    <tr><td>ホイール / 空白ドラッグ</td><td>パン(移動)</td></tr>
+    <tr><td>ダブルクリック</td><td>テキスト編集</td></tr>
+  </table>
+  <form method="dialog" style="margin-top:10px"><button>閉じる</button></form>
+</dialog>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
