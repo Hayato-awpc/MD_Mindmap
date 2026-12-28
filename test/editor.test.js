@@ -453,3 +453,18 @@ test('ファイル間移動: 要約ノードへの移動・存在しない移動
   assert.equal(a.planTarget(A.children[0], 'before').index, 0);
   assert.equal(b.planTarget(bs, 'child'), null);
 });
+
+/* ---------------- Phase 5: 同じ範囲の要約は1つだけ ---------------- */
+test('要約: 同じ範囲には重ねて作れず、既存の要約を取得できる。範囲が違えば作れる', () => {
+  const { ed, root, T1, T2, T3 } = setup2();
+  const s = ed.createSummary([T1, T2]);
+  ed.setText(s, '既存');
+  assert.equal(ed.existingSummary([T1, T2]), s);
+  assert.equal(ed.existingSummary([T2, T1]), s);   // 選択順は無関係
+  assert.equal(ed.createSummary([T1, T2]), null);
+  assert.equal(root.children.filter(isSummary).length, 1);
+  assert.equal(ed.existingSummary([T1]), null);     // 範囲が違う
+  assert.notEqual(ed.createSummary([T1]), null);    // 範囲が違えば作れる
+  assert.equal(root.children.filter(isSummary).length, 2);
+  assert.equal(ed.existingSummary([T3]), null);
+});

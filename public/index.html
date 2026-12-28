@@ -16,7 +16,25 @@ body { display: flex; flex-direction: column; }
 #status[data-s="err"], #status[data-s="conflict"] { color: #d33; cursor: pointer; font-weight: bold; }
 #banner { display: none; padding: 6px 10px; background: #fff3cd; color: #553; }
 #banner button { margin-left: 8px; font: inherit; }
-#main { position: relative; flex: 1; min-height: 0; }
+#body { flex: 1; min-height: 0; display: flex; }
+#main { position: relative; flex: 1; min-width: 0; min-height: 0; }
+#side { width: 250px; flex: none; display: flex; flex-direction: column; background: var(--bar); border-right: 1px solid var(--muted); }
+#side.closed { display: none; }
+#fxHead { display: flex; justify-content: space-between; align-items: center; padding: 6px 8px; }
+#fxHead button { font: inherit; font-size: 12px; padding: 1px 6px; margin-left: 4px; }
+#fxFilter { margin: 0 8px 6px; font: inherit; padding: 3px 6px; }
+#fx { flex: 1; overflow: auto; outline: none; padding-bottom: 20px; }
+.fx-row { padding: 3px 8px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: none; }
+.fx-row:hover { background: rgba(127,127,127,.15); }
+.fx-row.sel { background: rgba(11,107,203,.18); }
+.fx-row.cur { font-weight: bold; color: var(--link); }
+.fx-row.root { color: var(--muted); }
+.fx-row.drop, #fx.drop { outline: 2px dashed #0b6bcb; outline-offset: -2px; background: rgba(11,107,203,.12); }
+.fx-input { width: calc(100% - 4px); font: inherit; padding: 1px 4px; }
+.fx-empty { padding: 8px; color: var(--muted); }
+#fxMenu { position: fixed; display: none; z-index: 20; background: var(--node); color: var(--fg); border: 1px solid var(--muted); border-radius: 6px; box-shadow: 0 4px 14px rgba(0,0,0,.3); padding: 3px 0; min-width: 150px; }
+.fx-mi { padding: 4px 14px; cursor: pointer; }
+.fx-mi:hover { background: #0b6bcb; color: #fff; }
 #svg { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; user-select: none; }
 #svg.panning { cursor: grabbing; }
 .edges path { fill: none; stroke-width: 2.5; stroke-linecap: round; }
@@ -56,20 +74,27 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
 </head>
 <body>
 <div id="bar">
+  <button id="fxBtn" title="ファイルパネルの開閉 (Ctrl+B)">☰</button>
   <button id="backBtn" title="直前のページへ戻る (Alt+←)" disabled>← 戻る</button>
-  <select id="files" title="ファイル"></select>
-  <button id="new">新規</button>
   <button id="sumBtn" title="選択したノードをまとめる要約を作成 (Ctrl+])">要約 (Ctrl+])</button>
   <button id="helpBtn">ショートカット (F1)</button>
   <span id="status" data-s="ok">読み込み中…</span>
 </div>
 <div id="banner"></div>
+<div id="body">
+<aside id="side">
+  <div id="fxHead"><b>ファイル</b><span><button id="fxNewFile" title="新規ファイル">＋ファイル</button><button id="fxNewDir" title="新規フォルダ">＋フォルダ</button></span></div>
+  <input id="fxFilter" placeholder="絞り込み…" autocomplete="off">
+  <div id="fx" tabindex="0"></div>
+</aside>
 <div id="main">
   <svg id="svg"><g id="view"></g></svg>
   <div id="band"></div>
   <div id="ac"></div>
   <input id="edit" type="text" spellcheck="false" autocomplete="off">
 </div>
+</div>
+<div id="fxMenu"></div>
 <dialog id="help">
   <h3 style="margin-top:0">ショートカット</h3>
   <table>
@@ -83,6 +108,7 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
     <tr><td>/</td><td>折りたたみ / 展開(子ノードの表示切替)</td></tr>
     <tr><td>E / ▸ボタン</td><td>[[リンク]]先のマインドマップを、そのノードの下に展開 / 閉じる</td></tr>
     <tr><td>Ctrl+クリック / Ctrl+Enter</td><td>[[リンク]]先のページを開く(未作成なら確認して作成)</td></tr>
+    <tr><td>Ctrl+B</td><td>ファイルパネル(左)の開閉。パネルでは、クリックで開く・右クリックで新規作成/名前の変更(F2)・ドラッグでフォルダへ移動(他ファイルのリンクも自動で更新)</td></tr>
     <tr><td>Alt+←</td><td>直前のページへ戻る</td></tr>
     <tr><td>Ctrl+Z / Ctrl+Y</td><td>元に戻す / やり直し</td></tr>
     <tr><td>Ctrl+S</td><td>今すぐ保存</td></tr>
@@ -94,7 +120,7 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
     <tr><td>[[ を入力 / Ctrl+K(編集中)</td><td>]] を補い、作成日時の新しいファイル順に候補を表示(↑↓ Enter/Tab で選択、Esc で閉じる)</td></tr>
     <tr><td>空白をドラッグ</td><td>範囲選択(Ctrl/Shift を押しながらで追加)</td></tr>
     <tr><td>Ctrl/Shift+クリック</td><td>選択の追加・解除(Ctrl+A で全選択)。リンクのノードは Shift+クリック</td></tr>
-    <tr><td>Ctrl+]</td><td>選択ノードの要約を作成(同じ親のノードのみ)</td></tr>
+    <tr><td>Ctrl+]</td><td>選択ノードの要約を作成(同じ親のノードのみ。同じ範囲に既に要約があるときは、その要約を編集)</td></tr>
     <tr><td>Space を押しながらドラッグ / 中ボタン</td><td>パン(移動)</td></tr>
   </table>
   <form method="dialog" style="margin-top:10px"><button>閉じる</button></form>

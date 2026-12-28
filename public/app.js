@@ -5,7 +5,7 @@ import { firstLink, resolveLink, pagePathFor } from '/src/links.js';
 
 const $ = (s) => document.querySelector(s);
 const svg = $('#svg'), gView = $('#view'), input = $('#edit'), statusEl = $('#status');
-const fileSel = $('#files'), banner = $('#banner'), help = $('#help'), bandEl = $('#band');
+const banner = $('#banner'), help = $('#help'), bandEl = $('#band');
 
 const FONT = '14px "Yu Gothic UI", Meiryo, system-ui, sans-serif';
 const ctx = document.createElement('canvas').getContext('2d');
@@ -342,7 +342,8 @@ async function openPage(path, push = true) {
   S.view = { x: 60, y: 60, k: 1 };
   localStorage.setItem('mm.last', path);
   if (!files.includes(path)) await refreshFiles();
-  fileSel.value = path;
+  fxReveal(path);
+  fxRender();
   $('#backBtn').disabled = !S.nav.length;
   setStatus();
   render();
@@ -369,20 +370,20 @@ function openLink(it) {
   return null;
 }
 let lastFilesKey = '';
-async function refreshFiles(select) {
+async function refreshFiles() {
   try {
-    const list = await (await fetch('/api/files')).json();
-    files = list.map((f) => f.path);
+    const t = await (await fetch('/api/tree')).json();
+    files = t.files.map((f) => f.path);
+    folders = t.folders;
     fileMeta.clear();
-    list.forEach((f) => fileMeta.set(f.path, f));
+    t.files.forEach((f) => fileMeta.set(f.path, f));
   } catch { return files; }
-  fileSel.innerHTML = files.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`).join('');
-  if (select) fileSel.value = select; else if (S.main) fileSel.value = S.main.path;
-  const key = files.join('\n');
+  const key = `${files.join('\n')}\n--\n${folders.join('\n')}`;
   if (key !== lastFilesKey) {
     lastFilesKey = key;
     resolveCache.clear();
     for (const [p, F] of pages) if (F.error && files.includes(p)) pages.delete(p); // 作られたファイルは読み直せるようにする
+    fxRender();
     if (S.main) render(); // リンクの解決結果が変わる
   }
   return files;
@@ -399,14 +400,210 @@ setInterval(async () => {
     setStatus();
   }
 }, 2000);
-fileSel.addEventListener('change', async () => { const p = fileSel.value; fileSel.blur(); await openPage(p); });
-$('#new').addEventListener('click', async () => {
-  let name = prompt('新しいファイル名(例: 設備保全 / 分析/手法)');
-  if (!name) return;
-  name = name.trim();
-  if (!name.toLowerCase().endsWith('.md')) name += '.md';
-  await createPage(name);
+/* ================= ファイルエクスプローラー(左パネル) =================
+ * 開閉できるパネルにフォルダ/ファイルのツリーを表示し、新規作成・名前の変更・ドラッグでの移動ができる。
+ * リネーム・移動のときは、他ファイルの [[リンク]] もサーバー側で新しい名前に書き換える。 */
+const side = $('#side'), fx = $('#fx'), fxFilterEl = $('#fxFilter'), fxMenu = $('#fxMenu');
+let folders = [];
+const fxOpen = new Set(JSON.parse(localStorage.getItem('mm.fxopen') || '[]'));
+let fxSel = null;     // 選択中の行 {path, kind: 'file'|'folder'|'root'}
+let fxEdit = null;    // インライン入力中 {mode: 'rename'|'file'|'dir', path?, kind?, parent?}
+let fxFilter = '';
+let fxDrag = null;
+const byJa = (a, b) => a.localeCompare(b, 'ja');
+const dirOfPath = (p) => (p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '');
+const nameOfPath = (p) => p.split('/').pop();
+const saveOpen = () => localStorage.setItem('mm.fxopen', JSON.stringify([...fxOpen]));
+function fxReveal(path) { // 開いているファイルが見えるよう、親フォルダを開く
+  let changed = false;
+  for (let d = dirOfPath(path); d; d = dirOfPath(d)) if (!fxOpen.has(d)) { fxOpen.add(d); changed = true; }
+  if (changed) saveOpen();
+}
+function fxTree() {
+  const root = { dirs: new Map(), files: [] };
+  const dirNode = (p) => {
+    let n = root;
+    if (p) for (const seg of p.split('/')) { if (!n.dirs.has(seg)) n.dirs.set(seg, { dirs: new Map(), files: [] }); n = n.dirs.get(seg); }
+    return n;
+  };
+  folders.forEach(dirNode);
+  files.forEach((f) => dirNode(dirOfPath(f)).files.push(f));
+  return root;
+}
+function fxRow(kind, path, depth, label) {
+  const pad = `padding-left:${8 + depth * 14}px`;
+  if (fxEdit?.mode === 'rename' && fxEdit.path === path) return `<div class="fx-row" style="${pad}"><input class="fx-input" value="${esc(label)}"></div>`;
+  const cls = ['fx-row', kind, kind === 'file' && S.main?.path === path && 'cur', fxSel?.path === path && fxSel.kind === kind && 'sel'].filter(Boolean).join(' ');
+  const mark = kind === 'folder' ? (fxOpen.has(path) ? '▾ ' : '▸ ') : '';
+  return `<div class="${cls}" ${kind === 'root' ? '' : 'draggable="true"'} data-kind="${kind}" data-path="${esc(path)}" style="${pad}" title="${esc(path)}">${mark}${esc(label)}</div>`;
+}
+function fxRender() {
+  if (!fx) return;
+  const out = [];
+  const q = fxFilter.trim().toLowerCase();
+  if (q) { // 絞り込み中は、一致するファイルをパス付きで一覧表示する
+    files.filter((f) => f.toLowerCase().includes(q)).sort(byJa).forEach((f) => out.push(fxRow('file', f, 0, f.replace(/\.md$/i, ''))));
+    if (!out.length) out.push('<div class="fx-empty">一致するファイルがありません</div>');
+  } else {
+    out.push(fxRow('root', '', 0, '(ルート)'));
+    const newRow = (depth) => `<div class="fx-row" style="padding-left:${8 + depth * 14}px"><input class="fx-input" placeholder="${fxEdit.mode === 'dir' ? 'フォルダ名' : 'ファイル名(例: 分析/手法)'}"></div>`;
+    const walk = (node, base, depth) => {
+      if (fxEdit && fxEdit.mode !== 'rename' && fxEdit.parent === base) out.push(newRow(depth));
+      for (const d of [...node.dirs.keys()].sort(byJa)) {
+        const p = base ? `${base}/${d}` : d;
+        out.push(fxRow('folder', p, depth, d));
+        if (fxOpen.has(p)) walk(node.dirs.get(d), p, depth + 1);
+      }
+      for (const f of [...node.files].sort(byJa)) out.push(fxRow('file', f, depth, nameOfPath(f).replace(/\.md$/i, '')));
+    };
+    walk(fxTree(), '', 1);
+  }
+  fx.innerHTML = out.join('');
+  const inp = fx.querySelector('.fx-input');
+  if (inp) {
+    inp.focus();
+    inp.select();
+    inp.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') { e.preventDefault(); fxCommit(inp.value); }
+      else if (e.key === 'Escape') { fxEdit = null; fxRender(); }
+    });
+    inp.addEventListener('blur', () => { if (fxEdit && document.contains(inp)) { fxEdit = null; fxRender(); } });
+  }
+}
+const fxTargetDir = () => (fxSel ? (fxSel.kind === 'folder' ? fxSel.path : fxSel.kind === 'file' ? dirOfPath(fxSel.path) : '') : S.main ? dirOfPath(S.main.path) : '');
+function fxStartCreate(mode) {
+  const parent = fxTargetDir();
+  if (parent) { fxOpen.add(parent); fxReveal(parent); saveOpen(); }
+  fxFilter = ''; fxFilterEl.value = '';
+  fxEdit = { mode, parent };
+  fxRender();
+}
+function fxStartRename() {
+  if (!fxSel || fxSel.kind === 'root') return;
+  fxEdit = { mode: 'rename', path: fxSel.path, kind: fxSel.kind };
+  fxRender();
+}
+async function fxCommit(value) {
+  const e = fxEdit;
+  fxEdit = null;
+  value = value.trim();
+  if (!value) { fxRender(); return; }
+  if (e.mode === 'file') {
+    await createPage((e.parent ? `${e.parent}/` : '') + value.replace(/\.md$/i, '') + '.md');
+  } else if (e.mode === 'dir') {
+    const rel = (e.parent ? `${e.parent}/` : '') + value;
+    const r = await fetch(`/api/mkdir?path=${enc(rel)}`, { method: 'POST' });
+    if (r.status === 409) alert('同じ名前のフォルダ/ファイルが既にあります');
+    else if (!r.ok) alert('フォルダを作成できませんでした');
+    else { fxOpen.add(rel); fxReveal(rel); saveOpen(); fxSel = { path: rel, kind: 'folder' }; await refreshFiles(); }
+    fxRender();
+  } else {
+    if (/[\\/]/.test(value)) { alert('名前に / や \\ は使えません(移動はドラッグで行います)'); fxRender(); return; }
+    const nn = e.kind === 'file' ? `${value.replace(/\.md$/i, '')}.md` : value;
+    const dir = dirOfPath(e.path);
+    await movePath(e.path, dir ? `${dir}/${nn}` : nn, e.kind);
+  }
+}
+/** ファイル/フォルダの名前変更・移動。他ファイルのリンクはサーバー側で書き換えられる。 */
+async function movePath(from, to, kind) {
+  if (from === to) { fxRender(); return false; }
+  await saveAll(); // 未保存の編集を先に書き出す(古い内容でリンクを書き換えないため)
+  const r = await fetch(`/api/rename?from=${enc(from)}&to=${enc(to)}`, { method: 'POST' });
+  if (r.status === 409) { alert('同じ名前のファイル/フォルダが既にあります'); fxRender(); return false; }
+  if (!r.ok) { alert('名前の変更・移動に失敗しました'); fxRender(); return false; }
+  const j = await r.json();
+  for (const [o, n] of Object.entries(j.mapping)) { // 読み込み済みページ・履歴のパスを付け替える
+    const F = pages.get(o);
+    if (F) { pages.delete(o); F.path = n; pages.set(n, F); }
+    S.nav = S.nav.map((x) => (x === o ? n : x));
+    if (localStorage.getItem('mm.last') === o) localStorage.setItem('mm.last', n);
+  }
+  if (kind === 'folder') { // 開閉状態も付け替える
+    for (const o of [...fxOpen]) if (o === from || o.startsWith(`${from}/`)) { fxOpen.delete(o); fxOpen.add(to + o.slice(from.length)); }
+    saveOpen();
+  }
+  fxReveal(to);
+  fxSel = { path: to, kind };
+  await refreshFiles();
+  for (const p of j.updated) { const F = pages.get(p); if (F?.doc && !F.unsaved) await reloadPage(F); }
+  flash(j.updated.length ? `名前を変更しました(${j.updated.length}件のファイルのリンクを更新)` : '名前を変更しました');
+  fxRender();
+  if (S.main) render();
+  $('#backBtn').disabled = !S.nav.length;
+  return true;
+}
+function fxMenuShow(x, y, row) {
+  const items = [['新規ファイル', () => fxStartCreate('file')], ['新規フォルダ', () => fxStartCreate('dir')]];
+  if (row && row.dataset.kind !== 'root') items.push(['名前の変更 (F2)', fxStartRename]);
+  fxMenu.innerHTML = items.map(([l], i) => `<div class="fx-mi" data-i="${i}">${l}</div>`).join('');
+  fxMenu.style.left = `${x}px`; fxMenu.style.top = `${y}px`; fxMenu.style.display = 'block';
+  fxMenu.onclick = (e) => { const d = e.target.closest('.fx-mi'); fxMenu.style.display = 'none'; if (d) items[Number(d.dataset.i)][1](); };
+}
+document.addEventListener('click', (e) => { if (!e.target.closest('#fxMenu')) fxMenu.style.display = 'none'; });
+fx.addEventListener('click', (e) => {
+  const row = e.target.closest('.fx-row[data-kind]');
+  if (!row) return;
+  const kind = row.dataset.kind, p = row.dataset.path;
+  fxSel = { path: p, kind };
+  if (kind === 'folder') { if (fxOpen.has(p)) fxOpen.delete(p); else fxOpen.add(p); saveOpen(); fxRender(); }
+  else if (kind === 'file') { fxRender(); fx.blur(); openPage(p); } // 開いたら、キー操作がマップに効くようフォーカスを外す
+  else fxRender();
 });
+fx.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  const row = e.target.closest('.fx-row[data-kind]');
+  if (row) fxSel = { path: row.dataset.path, kind: row.dataset.kind };
+  fxRender();
+  fxMenuShow(e.clientX, e.clientY, row);
+});
+fx.addEventListener('keydown', (e) => {
+  if (e.target.tagName === 'INPUT') return;
+  if (e.key === 'F2') { e.preventDefault(); fxStartRename(); }
+  else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'b') { e.preventDefault(); toggleSide(); }
+});
+// ---- ドラッグ&ドロップで移動(フォルダ行・ルート行・空白に落とす) ----
+const fxDropDest = (e) => {
+  if (!fxDrag) return null;
+  const row = e.target.closest?.('.fx-row[data-kind]');
+  const dest = !row || row.dataset.kind === 'root' ? '' : row.dataset.kind === 'folder' ? row.dataset.path : dirOfPath(row.dataset.path);
+  if (dest === dirOfPath(fxDrag.path)) return null; // 元と同じ場所
+  if (fxDrag.kind === 'folder' && (dest === fxDrag.path || dest.startsWith(`${fxDrag.path}/`))) return null; // 自分の中へは移動できない
+  return dest;
+};
+const fxClearDrop = () => fx.querySelectorAll('.drop').forEach((n) => n.classList.remove('drop'));
+fx.addEventListener('dragstart', (e) => {
+  const row = e.target.closest('.fx-row[draggable]');
+  if (!row) return;
+  fxDrag = { path: row.dataset.path, kind: row.dataset.kind };
+  e.dataTransfer.setData('text/plain', row.dataset.path);
+  e.dataTransfer.effectAllowed = 'move';
+});
+fx.addEventListener('dragover', (e) => {
+  const dest = fxDropDest(e);
+  fxClearDrop();
+  if (dest === null) return;
+  e.preventDefault();
+  (fx.querySelector(`.fx-row[data-kind="${dest ? 'folder' : 'root'}"][data-path="${CSS.escape(dest)}"]`) ?? fx).classList.add('drop');
+});
+fx.addEventListener('dragleave', (e) => { if (!fx.contains(e.relatedTarget)) fxClearDrop(); });
+fx.addEventListener('drop', (e) => {
+  const dest = fxDropDest(e);
+  fxClearDrop();
+  if (dest === null) return;
+  e.preventDefault();
+  const d = fxDrag;
+  fxDrag = null;
+  movePath(d.path, (dest ? `${dest}/` : '') + nameOfPath(d.path), d.kind);
+});
+fx.addEventListener('dragend', () => { fxDrag = null; fxClearDrop(); });
+fxFilterEl.addEventListener('input', () => { fxFilter = fxFilterEl.value; fxRender(); });
+function toggleSide() { side.classList.toggle('closed'); localStorage.setItem('mm.fxclosed', side.classList.contains('closed') ? '1' : '0'); }
+if (localStorage.getItem('mm.fxclosed') === '1') side.classList.add('closed');
+$('#fxBtn').addEventListener('click', toggleSide);
+$('#fxNewFile').addEventListener('click', () => fxStartCreate('file'));
+$('#fxNewDir').addEventListener('click', () => fxStartCreate('dir'));
 $('#helpBtn').addEventListener('click', () => help.showModal());
 $('#backBtn').addEventListener('click', goBack);
 
@@ -480,9 +677,11 @@ function toggleExpand(n) {
 function makeSummary() {
   const nodes = selNodes();
   const groups = groupByPage(nodes);
-  const s = groups.size === 1 ? [...groups.keys()][0].ed.createSummary(nodes) : null;
+  const F = groups.size === 1 ? [...groups.keys()][0] : null;
+  const dup = F?.ed.existingSummary(nodes);
+  if (dup) { flash('同じ範囲の要約が既にあります。既存の要約を編集します'); startEdit(dup); return; } // 同じ箇所の要約は1つだけ
+  const s = F ? F.ed.createSummary(nodes) : null;
   if (!s) { flash('要約は、同じ親を持つノードを選んでから作成してください'); return; }
-  const F = [...groups.keys()][0];
   owner.set(s, F);
   touch(F);
   startEdit(s, true);
@@ -662,7 +861,7 @@ let spaceDown = false, spaceUsed = false;
 document.addEventListener('keydown', (e) => {
   if (e.isComposing || e.keyCode === 229) return;
   const tag = e.target.tagName;
-  if (S.editing || tag === 'SELECT' || help.open || !S.main) return;
+  if (S.editing || tag === 'SELECT' || tag === 'INPUT' || tag === 'TEXTAREA' || e.target.closest?.('#side') || help.open || !S.main) return;
   if (drag) { if (e.key === 'Escape') { e.preventDefault(); cancelDrag(); } return; }
   if (press?.float) { if (e.key === 'Escape') { e.preventDefault(); S.floatDrag = null; press = null; render(); } return; }
   const n = S.sel, mod = e.ctrlKey || e.metaKey;
@@ -676,6 +875,7 @@ document.addEventListener('keydown', (e) => {
     else if (k === '0') { stop(); S.view = { x: 60, y: 60, k: 1 }; applyView(); }
     else if (k === 'a') { stop(); const all = items.map((i) => i.n); setSelection(new Set(all), all[0]); }
     else if (e.key === ']') { stop(); makeSummary(); }
+    else if (k === 'b') { stop(); toggleSide(); }
     else if (e.key === 'Enter') { stop(); const it = n && itemOf(n); if (it?.link) openLink(it); }
     return;
   }
@@ -736,11 +936,15 @@ function planFor(nodes, tgtItem, zone) {
   const groups = groupByPage(nodes);
   if (groups.size !== 1) return { cross: true, why: '複数ファイルのノードをまとめて移動することはできません' };
   const src = [...groups.keys()][0];
+  const tops = new Set(src.ed.topLevel(nodes).filter((n) => !isSummary(n)));
+  if (!tops.size) return null;
+  // 移動するノードの中(展開したリンク先の内側を含む、表示上の子孫)へは移動できない。
+  // 表示上の親をたどって確認することで、リンクを経由した「親ノードを子ノードへ移動」も防ぐ。
+  for (let it = tgtItem; it; it = it.parent) if (tops.has(it.n)) return null;
   if (src === dst) {
     const plan = dst.ed.planDropMany(nodes, tgt, zone);
     return plan ? { ...plan, F: dst, src } : null;
   }
-  if (!src.ed.topLevel(nodes).some((n) => !isSummary(n))) return null;
   const plan = dst.ed.planTarget(tgt, zone);
   return plan ? { ...plan, F: dst, src } : null;
 }
@@ -828,6 +1032,7 @@ svg.addEventListener('mousedown', (e) => e.preventDefault()); // 既定のフォ
 svg.addEventListener('pointerdown', (e) => {
   if (e.button === 2) return;
   if (S.editing) endEdit(true);
+  document.activeElement?.blur?.(); // エクスプローラー等にフォーカスが残っていると、マップのキー操作が効かない
   if (e.button === 1 || spaceDown) { spaceUsed = true; startPan(e); return; }
   const g = e.target.closest('.nd');
   if (g) {

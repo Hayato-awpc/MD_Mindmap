@@ -130,7 +130,7 @@ export class Editor {
    * 要約ノードを作る。選択ノードは同じ親の子であること。最初〜最後の対象の間(通常の子)を覆い、
    * 最後の対象の直後に挿入する。作成できなければ null。
    */
-  createSummary(nodes) {
+  #summarySpan(nodes) {
     const tops = this.topLevel(nodes).filter((n) => !isSummary(n));
     if (!tops.length) return null;
     const f0 = this.find(tops[0]);
@@ -138,9 +138,22 @@ export class Editor {
     const list = f0.list;
     const idx = tops.map((n) => list.indexOf(n));
     const lo = Math.min(...idx), hi = Math.max(...idx);
+    return { parent: f0.parent, list, hi, targets: list.slice(lo, hi + 1).filter((n) => !isSummary(n)) };
+  }
+
+  /** 選択ノードと全く同じ範囲を覆う既存の要約があれば返す(同じ箇所の要約は1つだけにするため)。 */
+  existingSummary(nodes) {
+    const sp = this.#summarySpan(nodes);
+    if (!sp) return null;
+    return sp.list.find((s) => isSummary(s) && s.targets.length === sp.targets.length && s.targets.every((t, i) => t === sp.targets[i])) ?? null;
+  }
+
+  createSummary(nodes) {
+    const sp = this.#summarySpan(nodes);
+    if (!sp || this.existingSummary(nodes)) return null; // 同じ範囲の要約は重ねて作らない
     const s = makeNode('');
-    s.targets = list.slice(lo, hi + 1).filter((n) => !isSummary(n));
-    this.#run(this.#insertCmd(f0.parent, hi + 1, s));
+    s.targets = sp.targets;
+    this.#run(this.#insertCmd(sp.parent, sp.hi + 1, s));
     return s;
   }
 
