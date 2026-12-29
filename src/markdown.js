@@ -138,3 +138,15 @@ export function getProp(doc, key) {
 }
 
 export const isMindmap = (doc) => getProp(doc, 'type') === 'mindmap';
+
+/**
+ * 各ノードの見出し行の位置(0始まりの行番号)を、保存時と同じ並びで返す。
+ * 内容検索の「n行目」から、その行を含むノードを求めるのに使う。
+ */
+export function nodeLineMap(doc) {
+  let line = (doc.frontmatter ? doc.frontmatter.length + 2 : 0) + doc.preamble.length;
+  const out = [];
+  const walk = (nodes) => { for (const n of nodes) { out.push({ node: n, line }); line += 1 + n.note.length; walk(n.children); } };
+  walk(doc.roots);
+  return out;
+}

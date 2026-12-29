@@ -20,9 +20,15 @@ body { display: flex; flex-direction: column; }
 #main { position: relative; flex: 1; min-width: 0; min-height: 0; }
 #side { width: 250px; flex: none; display: flex; flex-direction: column; background: var(--bar); border-right: 1px solid var(--muted); }
 #side.closed { display: none; }
-#fxHead { display: flex; justify-content: space-between; align-items: center; padding: 6px 8px; }
+#fxHead { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px; padding: 6px 8px; }
+#fxHead b { white-space: nowrap; } #fxHead span { display: flex; flex-wrap: wrap; gap: 4px; }
 #fxHead button { font: inherit; font-size: 12px; padding: 1px 6px; margin-left: 4px; }
-#fxFilter { margin: 0 8px 6px; font: inherit; padding: 3px 6px; }
+#fxSearch { display: flex; gap: 4px; margin: 0 8px 6px; }
+#fxFilter { flex: 1; min-width: 0; font: inherit; padding: 3px 6px; }
+#fxModes button { font: inherit; font-size: 12px; padding: 2px 6px; } #fxModes button.on { background: #0b6bcb; color: #fff; }
+#fxGopts { display: none; gap: 12px; margin: 0 8px 6px; font-size: 12px; }
+.fx-gf { font-weight: bold; background: rgba(127,127,127,.12); }
+.fx-gm { padding-left: 18px; color: var(--muted); font-size: 12px; } .fx-gm mark { background: #ffe066; color: #222; padding: 0 1px; }
 #fx { flex: 1; overflow: auto; outline: none; padding-bottom: 20px; }
 .fx-row { padding: 3px 8px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: none; }
 .fx-row:hover { background: rgba(127,127,127,.15); }
@@ -107,7 +113,7 @@ body { display: flex; flex-direction: column; }
 #band { position: absolute; display: none; border: 1px dashed #0b6bcb; background: rgba(11,107,203,.12); pointer-events: none; }
 .nd.summary rect { stroke-dasharray: 6 3; }
 .nd.summary text { font-style: italic; }
-#edit { position: absolute; display: none; border: 2px solid #0b6bcb; border-radius: 6px; padding: 0 10px; background: var(--node); color: var(--fg); font-family: inherit; outline: none; }
+#edit { position: absolute; display: none; box-sizing: border-box; border: 2px solid #0b6bcb; border-radius: 6px; padding: 5px 10px; background: var(--node); color: var(--fg); font-family: inherit; font-size: 14px; line-height: 20px; outline: none; resize: none; overflow: hidden; white-space: pre-wrap; word-break: break-all; }
 dialog { border: 1px solid var(--muted); border-radius: 8px; background: var(--bg); color: var(--fg); }
 dialog table { border-collapse: collapse; }
 dialog td { padding: 3px 14px 3px 0; }
@@ -127,15 +133,16 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
 <div id="banner"></div>
 <div id="body">
 <aside id="side">
-  <div id="fxHead"><b>ファイル</b><span><button id="fxNewFile" title="新規ファイル">＋ファイル</button><button id="fxNewDir" title="新規フォルダ">＋フォルダ</button></span></div>
-  <input id="fxFilter" placeholder="絞り込み…" autocomplete="off">
+  <div id="fxHead"><b>ファイル</b><span><button id="fxBase" title="選択中(または開いている)フォルダの階層・ファイル構造を、マインドマップで表示します(自動更新)">Base</button><button id="fxNewFile" title="新規ファイル">＋ファイル</button><button id="fxNewDir" title="新規フォルダ">＋フォルダ</button></span></div>
+  <div id="fxSearch"><input id="fxFilter" placeholder="絞り込み…" autocomplete="off"><span id="fxModes"><button data-fxm="name" class="on" title="ファイル名で絞り込み">名前</button><button data-fxm="grep" title="全ファイルの内容を検索 (Ctrl+Shift+F)">内容</button></span></div>
+  <div id="fxGopts"><label title="大文字・小文字を区別"><input type="checkbox" id="gCs"> Aa</label><label title="正規表現"><input type="checkbox" id="gRe"> .*</label></div>
   <div id="fx" tabindex="0"></div>
 </aside>
 <div id="main">
   <svg id="svg"><g id="view"></g></svg>
   <div id="band"></div>
   <div id="ac"></div>
-  <input id="edit" type="text" spellcheck="false" autocomplete="off">
+  <textarea id="edit" rows="1" spellcheck="false" autocomplete="off"></textarea>
 </div>
 <section id="tblPane"></section>
 </div>
@@ -162,6 +169,10 @@ dialog td:first-child { font-family: monospace; white-space: nowrap; }
     <tr><td>表: 矢印 / Tab / Enter・F2 / 文字キー</td><td>セル移動 / 次のセル(最後のセルで新しい行) / 編集(Enter で確定・下へ、Esc で取消) / そのまま入力して編集開始。Delete=セルを空に、Alt+↑↓=行を移動、Ctrl+Z/Y=元に戻す</td></tr>
     <tr><td>表: 見出し ▾ / 見出しクリック</td><td>列の名前・型(テキスト/数値/真偽値/選択肢/URL/日付)・選択肢・地図に表示・隠す・移動・削除 / 並べ替え(昇順→降順→解除。表示のみで、「この並びをマップに反映」で確定)。見出しのドラッグで列の並べ替え、境界のドラッグで列幅</td></tr>
     <tr><td>表: ⠿ / チェック / ⤴ / CSV</td><td>⠿ドラッグで行の並べ替え / チェックで複数行の複製・削除 / ⤴でそのノードをマップに表示 / CSV出力・取込(Excelの Shift_JIS も可)。Ctrl+C/V で、セル・行・複数セル(タブ区切り)をコピー・貼り付け</td></tr>
+    <tr><td>Ctrl+C(ノード選択中)</td><td>選択中のノードのテキストを、ノードごとに改行してクリップボードにコピー(画面に表示されている順)</td></tr>
+    <tr><td>[ を入力(編集中)</td><td>「]」を補完します(そのまま「]」を入力すると重ならずに進みます。<code>[|]</code> での Backspace は対で消えます)。もう一つ「[」を入力すると「[[]]」になり、リンクの候補が出ます</td></tr>
+    <tr><td>パネルの「Base」/ フォルダを右クリック</td><td>そのフォルダの階層・ファイル構造を<b>Baseマップ</b>として表示(ファイルの増減・更新に合わせて自動更新、編集不可)。ファイルはダブルクリック/Ctrl+クリックで開き、▸で中身を展開できます</td></tr>
+    <tr><td>パネルの「内容」/ Ctrl+Shift+F</td><td>全ファイルの内容を検索(grep)。Aa=大文字小文字を区別、.*=正規表現。結果をクリックすると、その行を含むノードを選択して開きます</td></tr>
     <tr><td>Alt+←</td><td>直前のページへ戻る</td></tr>
     <tr><td>Ctrl+Z / Ctrl+Y</td><td>元に戻す / やり直し</td></tr>
     <tr><td>Ctrl+S</td><td>今すぐ保存</td></tr>

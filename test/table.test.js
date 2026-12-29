@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parse, serialize } from '../src/markdown.js';
+import { parse, serialize, nodeLineMap } from '../src/markdown.js';
+import { buildBase, countNodes } from '../src/base.js';
 import { Editor } from '../src/editor.js';
 import { readProps, setProp, removeProp, renameProp, getProp, appendLines, allProps } from '../src/props.js';
 import { readTable, writeTable, newColumnId, normalizeValue, compareValues, matchCond, toCsv, parseCsv, displayValue, parseDate } from '../src/table.js';
@@ -247,4 +248,40 @@ test('パスのリンク: [パス] と [表示名](パス)。Wikiリンク・普
 test('画像の埋め込み: ![[画像]] と ![代替](パス)。外部URL・画像以外は対象外', () => {
   assert.deepEqual(findImages(['価格:: 1', '![[attachments/pump.png]]', '本文 ![[x.JPG|200]]', '![図](a%20b.webp)', '![[メモ]]', '![x](https://e.com/a.png)']), ['attachments/pump.png', 'x.JPG', 'a b.webp']);
   assert.deepEqual(findImages([]), []);
+});
+
+/* ---------------- Phase 7: 行番号→ノード / Baseマップ ---------------- */
+test('検索結果の行番号から、その行を含むノードを求められる(Frontmatter・本文・属性の行を含む)', () => {
+  const src = '---\ntype: mindmap\n---\n前置き\n# 根\n## A\n本文1\n本文2\n### A1\n価格:: 10\n## B\n';
+  const doc = parse(src);
+  const map = nodeLineMap(doc);
+  const lines = src.split('\n');
+  const nodeAt = (needle) => { const L = lines.findIndex((l) => l.includes(needle)); let hit = null; for (const e of map) if (e.line <= L) hit = e.node; return hit?.text; };
+  assert.equal(nodeAt('# 根'), '根');
+  assert.equal(nodeAt('本文2'), 'A');
+  assert.equal(nodeAt('価格:: 10'), 'A1');
+  assert.equal(nodeAt('## B'), 'B');
+  assert.deepEqual(map.map((e) => lines[e.line]), ['# 根', '## A', '### A1', '## B']);   // 見出し行の位置が合っている
+});
+
+test('Baseマップ: フォルダ階層・空フォルダ・ファイルを、フォルダ→ファイルの順に名前順で並べる', () => {
+  const files = ['A.md', '設備/ポンプ.md', '設備/バルブ.md', '設備/保全/月次.md', 'メモ/x.md'].map((path) => ({ path, mtime: 1 }));
+  const t = buildBase('', files, ['設備', '設備/保全', 'メモ', '空', 'メモ/空2']);
+  const ja = (a, b) => a.localeCompare(b, 'ja', { numeric: true });
+  assert.deepEqual(t.children.map((c) => `${c.kind}:${c.name}`), [...['メモ', '空', '設備'].sort(ja).map((n) => `folder:${n}`), 'file:A']);
+  const eq = t.children.find((c) => c.name === '設備');
+  assert.deepEqual(eq.children.map((c) => `${c.kind}:${c.name}`), ['folder:保全', 'file:バルブ', 'file:ポンプ']);
+  assert.equal(t.fileCount, 5);
+  assert.equal(t.dirCount, 5);
+  assert.equal(eq.fileCount, 3);
+  assert.equal(countNodes(t), 1 + 5 + 5);
+});
+
+test('Baseマップ: 起点フォルダ配下だけを対象にし、起点が空・存在しなくても壊れない', () => {
+  const files = ['A.md', '設備/ポンプ.md', '設備/保全/月次.md', '設備2/x.md'].map((path) => ({ path }));
+  const t = buildBase('設備', files, ['設備', '設備/保全', '設備2']);
+  assert.equal(t.name, '設備');
+  assert.deepEqual(t.children.map((c) => c.path), ['設備/保全', '設備/ポンプ.md']);   // 「設備2」は混ざらない
+  const none = buildBase('無い', files, ['設備']);
+  assert.deepEqual([none.children.length, none.fileCount], [0, 0]);
 });

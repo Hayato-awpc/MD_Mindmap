@@ -1,7 +1,2 @@
 { "name": "mindmap-md", "version": "0.1.0", "type": "module", "private": true,
-  "scripts": { 
-    "test": "node --test",
-    "build": "npm run build:frontend",
-    "build:frontend": "vite build",
-    "start": "node index.js"
-   } }
+  "scripts": { "test": "node --test" } }

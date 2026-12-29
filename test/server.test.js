@@ -174,3 +174,32 @@ test('他のOS形式のパス(例: LinuxでのC:\\…)は、実行場所のフ�
   assert.equal((await reveal('C:\\Docs\\仕様書.pdf')).status, 404);
   assert.deepEqual(await opened(), []);
 });
+
+/* ---------------- 内容検索(grep) ---------------- */
+test('内容検索: 大文字小文字を区別せず部分一致、行番号つき。結果はファイルごとに返る', async () => {
+  await w('検索/a.md', '# 見出し\nポンプの Cavitation 対策\n本文\n別の cavitation 行\n');
+  await w('検索/b.md', '---\ntype: mindmap\n---\n# b\n## CAVITATION メモ\n');
+  const r = await (await api('/api/grep?q=' + encodeURIComponent('cavitation'))).json();
+  const got = r.matches.filter((m) => m.path.startsWith('検索/')).map((m) => [m.path, m.line]);
+  assert.deepEqual(got, [['検索/a.md', 2], ['検索/a.md', 4], ['検索/b.md', 5]]);
+  assert.equal(r.truncated, false);
+  const cs = await (await api('/api/grep?cs=1&q=' + encodeURIComponent('cavitation'))).json();
+  assert.deepEqual(cs.matches.filter((m) => m.path.startsWith('検索/')).map((m) => [m.path, m.line]), [['検索/a.md', 4]]);
+});
+test('内容検索: 正規表現・不正な正規表現は400・空の検索語は結果なし', async () => {
+  const q = (s, extra = '') => api(`/api/grep?re=1${extra}&q=${encodeURIComponent(s)}`);
+  const r = await (await q('^## .*メモ$')).json();
+  assert.ok(r.matches.some((m) => m.path === '検索/b.md' && m.line === 5));
+  assert.equal((await q('(')).status, 400);
+  assert.deepEqual(await (await api('/api/grep?q=')).json(), { matches: [], files: 0, truncated: false });
+});
+test('内容検索: 長い行は一致箇所の周辺だけ返し、件数が多いときは打ち切りを知らせる', async () => {
+  await w('検索/long.md', `# 長い\n${'あ'.repeat(300)}目印${'い'.repeat(300)}\n`);
+  const r = await (await api('/api/grep?q=' + encodeURIComponent('目印'))).json();
+  const m = r.matches.find((x) => x.path === '検索/long.md');
+  assert.ok(m.text.includes('目印') && m.text.length <= 205 && m.text.startsWith('…') && m.text.endsWith('…'));
+  await w('検索/many.md', '# m\n' + Array.from({ length: 80 }, (_, i) => `同じ語 ${i}`).join('\n') + '\n');
+  const t = await (await api('/api/grep?q=' + encodeURIComponent('同じ語'))).json();
+  assert.equal(t.matches.filter((x) => x.path === '検索/many.md').length, 50); // 1ファイルあたり最大50件
+  assert.equal(t.truncated, true);
+});

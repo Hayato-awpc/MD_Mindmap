@@ -192,7 +192,40 @@ async function revealPath(res, url) {
   return send(res, 404, { error: 'not found', path: target });
 }
 
+/** ボールト内の全Markdownの内容を検索する(grep)。1行ずつ照合し、行番号と周辺の文字列を返す。 */
+async function grepVault(res, url) {
+  const q = url.searchParams.get('q') ?? '';
+  if (!q) return send(res, 200, { matches: [], files: 0, truncated: false });
+  const cs = url.searchParams.get('cs') === '1';
+  let rx = null;
+  if (url.searchParams.get('re') === '1') {
+    try { rx = new RegExp(q, cs ? '' : 'i'); } catch (e) { return send(res, 400, { error: `正規表現が正しくありません: ${e.message}` }); }
+  }
+  const needle = cs ? q : q.toLowerCase();
+  const MAX_MATCHES = 500, MAX_PER_FILE = 50, WINDOW = 200;
+  const matches = [];
+  let truncated = false, hitFiles = 0;
+  for (const f of await listMd(VAULT)) {
+    let text;
+    try { text = await fs.readFile(path.resolve(VAULT, f.path), 'utf8'); } catch { continue; }
+    const lines = text.split(/\r?\n/);
+    let n = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const idx = rx ? line.search(rx) : (cs ? line : line.toLowerCase()).indexOf(needle);
+      if (idx < 0) continue;
+      if (matches.length >= MAX_MATCHES || n >= MAX_PER_FILE) { truncated = true; break; }
+      const start = Math.max(0, idx - 60); // 長い行は、一致箇所の周辺だけを返す
+      matches.push({ path: f.path, line: i + 1, text: (start ? '…' : '') + line.slice(start, start + WINDOW) + (line.length > start + WINDOW ? '…' : '') });
+      if (n++ === 0) hitFiles++;
+    }
+    if (matches.length >= MAX_MATCHES) { truncated = true; break; }
+  }
+  return send(res, 200, { matches, files: hitFiles, truncated });
+}
+
 async function api(req, res, url) {
+  if (url.pathname === '/api/grep' && req.method === 'GET') return grepVault(res, url);
   if (url.pathname === '/api/img' && req.method === 'GET') return serveImage(res, url);
   if (url.pathname === '/api/upload' && req.method === 'POST') return uploadImage(req, res, url);
   if (url.pathname === '/api/reveal' && req.method === 'POST') return revealPath(res, url);
